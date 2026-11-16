@@ -42,6 +42,9 @@ struct RouteResources {
     uint32_t rank = 0;
     uint32_t rankSize = 0;
     uint32_t dieId = 0;
+    // Actual SDK direct endpoints, normalized IPv6 text, for physical resource
+    // registration. Empty for legacy relay-only resources.
+    std::string directLocalEid, directRemoteEid;
 };
 
 struct PeerPlanResources {

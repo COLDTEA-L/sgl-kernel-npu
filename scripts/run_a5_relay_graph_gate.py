@@ -14,11 +14,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--binary', required=True, type=Path)
     p.add_argument('--devices', required=True, help='ordered physical communication cards, e.g. 2,3')
-    p.add_argument('--relay-phys', required=True, help='ordered physical relay cards, e.g. 0,1')
-    p.add_argument('--relay-manifest', required=True, type=Path)
+    p.add_argument('--relay-phys', default='', help='optional ordered relay cards, up to six; omitted means direct-only')
+    p.add_argument('--relay-manifest', type=Path)
     p.add_argument('--notify', choices=['CALLBACK', 'D2H'], required=True)
     p.add_argument('--mode', choices=['GRAPH', 'EAGER'], required=True)
-    p.add_argument('--policy', default='cycle', help='cycle, direct, relay0, relay1, mixed')
+    p.add_argument('--policy', default='cycle', help='cycle, direct, mixed, or relay0..relay5 within the configured catalog')
     p.add_argument('--bytes', type=int, default=4 * 1024 * 1024)
     p.add_argument('--iters', type=int, default=20)
     p.add_argument('--hold-ms', type=int, default=100)
@@ -27,18 +27,22 @@ def main():
     a = p.parse_args()
     try:
         devices = [int(v) for v in a.devices.split(',')]
-        relays = [int(v) for v in a.relay_phys.split(',')]
+        relays = [int(v) for v in a.relay_phys.split(',')] if a.relay_phys else []
     except ValueError:
         p.error('card IDs must be comma-separated integers')
-    if len(devices) != 2 or len(relays) not in (1, 2) or min(devices + relays) < 0 or len(set(devices + relays)) != 2 + len(relays):
-        p.error('need two distinct endpoints plus 1/2 distinct external relays')
+    if len(devices) != 2 or len(relays) > 6 or min(devices + relays) < 0 or len(set(devices + relays)) != 2 + len(relays):
+        p.error('need two distinct endpoints plus 0..6 distinct external relays')
     if a.bytes < 1024 or a.bytes > 1 << 28 or a.bytes % 1024 or a.iters < 4 or not 0 <= a.hold_ms <= 10000 or a.timeout <= 0:
         p.error('invalid bytes/iters/hold/timeout')
-    manifest, binary = a.relay_manifest.resolve(), a.binary.resolve()
-    if not binary.is_file() or not manifest.is_file():
+    manifest, binary = a.relay_manifest.resolve() if a.relay_manifest else None, a.binary.resolve()
+    if bool(relays) != bool(manifest):
+        p.error('relay IDs and manifest must be supplied together; omit both for direct-only')
+    if not binary.is_file() or (manifest and not manifest.is_file()):
         p.error('binary and manifest must exist')
-    with manifest.open() as f:
-        rows = list(csv.DictReader((line for line in f if not line.startswith('#') and line.strip()), delimiter='\t'))
+    rows = []
+    if manifest:
+        with manifest.open() as f:
+            rows = list(csv.DictReader((line for line in f if not line.startswith('#') and line.strip()), delimiter='\t'))
     try:
         if [int(row['relay_phy']) for row in rows] != relays:
             p.error('manifest relay order differs from --relay-phys')
@@ -59,7 +63,8 @@ def main():
     # Avoid process-global routing overrides affecting an explicitly supplied plan.
     for key in list(env):
         if key.startswith(('A5_CCU_SYNTHETIC_', 'A5_CCU_DESC_', 'A5_CCU_PATH_', 'A5_CCU_SOURCE_ROUTE_')) or key in (
-                'LD_PRELOAD', 'HCCL_ALGO', 'A5_CCU_CHANNEL_SYNC_MODE', 'A5_GATE_POLICY'):
+                'LD_PRELOAD', 'HCCL_ALGO', 'A5_CCU_CHANNEL_SYNC_MODE', 'A5_GATE_POLICY', 'A5_GATE_RELAY_ONLY',
+                'A5_GATE_SCHED_SOCKET', 'A5_GATE_SCHED_JOB'):
             env.pop(key)
     if choices[a.policy] is not None:
         env['A5_GATE_POLICY'] = str(choices[a.policy])
@@ -70,7 +75,7 @@ def main():
             log = (out / f'rank{rank}.log').open('w')
             logs.append(log)
             command = [str(binary), str(rank), str(rank), str(out / 'bootstrap'), str(a.bytes),
-                       str(a.iters), str(manifest), a.notify, a.mode, str(a.hold_ms)]
+                       str(a.iters), str(manifest) if manifest else '-', a.notify, a.mode, str(a.hold_ms)]
             children.append(subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True))
         deadline = time.monotonic() + a.timeout
         while any(c.poll() is None for c in children):

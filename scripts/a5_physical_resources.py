@@ -7,15 +7,17 @@ from a5_ccu_machine_topology import directed_links, load_topology
 
 
 def link_key(a, ad, ap, b, bd, bp):
-    left, right = sorted(((int(a), int(ad), int(ap)), (int(b), int(bd), int(bp))))
-    return 'link:' + '<->'.join(f'{d}/{die}/{port}' for d, die, port in (left, right))
+    left, right = ((int(a), int(ad), int(ap)), (int(b), int(bd), int(bp)))
+    return 'link:' + '->'.join(f'{d}/{die}/{port}' for d, die, port in (left, right))
 
 
 def row_links(row):
     s, d, r = (int(row[k]) for k in ('src_phy', 'dst_phy', 'relay_phy'))
     sd, dd, rd = (int(row[k]) for k in ('src_die', 'dst_die', 'relay_die'))
     return [link_key(s, sd, row['src_port'], r, rd, row['relay_port_from_src']),
-            link_key(d, dd, row['dst_port'], r, rd, row['relay_port_to_dst'])]
+            link_key(r, rd, row['relay_port_to_dst'], d, dd, row['dst_port']),
+            link_key(d, dd, row['dst_port'], r, rd, row['relay_port_to_dst']),
+            link_key(r, rd, row['relay_port_from_src'], s, sd, row['src_port'])]
 
 
 class PhysicalInventory:
@@ -65,6 +67,43 @@ class PhysicalInventory:
             if not live:
                 raise ValueError('relay physical port is not live/verified')
         return row_links(row)
+
+    def direct_candidates(self, src, dst):
+        """Map all valid SDK endpoint pairs; never select/configure SDK direct."""
+        from a5_ccu_machine_topology import normalize_eid
+        bindings = self.provenance['bindings']
+        layers = sorted({b['net_layer'] for b in bindings})
+        result = {}
+        for layer in layers:
+            for link in directed_links(self.edges, src, dst, layer):
+                left = [b for b in bindings if b['device'] == src and b['verified'] and
+                        b['net_layer'] == layer and (b['die'], b['port']) == link['endpoint_port']]
+                right = [b for b in bindings if b['device'] == dst and b['verified'] and
+                         b['net_layer'] == layer and (b['die'], b['port']) == link['relay_port']]
+                for a in left:
+                    for b in right:
+                        if a['net_instance_id'] != b['net_instance_id']:
+                            continue
+                        if self.layer is not None and self.layer != (layer, a['net_instance_id']):
+                            continue
+                        unique = True
+                        for item in (a, b):
+                            ports = {(v['die'], v['port'], v['net_layer'], v['net_instance_id']) for v in bindings
+                                     if v['device'] == item['device'] and v['eid'] == item['eid']}
+                            unique = unique and len(ports) == 1
+                        if not unique:
+                            continue
+                        forward = link_key(src, a['die'], a['port'], dst, b['die'], b['port'])
+                        reverse = link_key(dst, b['die'], b['port'], src, a['die'], a['port'])
+                        key = (normalize_eid(a['eid']), normalize_eid(b['eid']))
+                        value = dict(src_eid=key[0], dst_eid=key[1], resources=[forward, reverse],
+                                     src_die=a['die'], dst_die=b['die'])
+                        if key in result and result[key] != value:
+                            raise ValueError('ambiguous SDK direct endpoint mapping')
+                        result[key] = value
+        if not result:
+            raise ValueError('no uniquely port-bound direct mapping; cannot account SDK-selected route')
+        return list(result.values())
 
 
 def conflicts(jobs):

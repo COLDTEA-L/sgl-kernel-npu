@@ -361,7 +361,8 @@ HcclResult SelectRoute(HcclComm comm, uint32_t rank, uint32_t peer,
                        uint32_t routeIndex, HcclChannelDesc *desc,
                        uint32_t *dieId, std::string *pathUid,
                        bool rebuildPublicFields = false,
-                       bool useSyntheticEnvironment = true)
+                       bool useSyntheticEnvironment = true,
+                       bool requireDirect = false)
 {
     if (desc == nullptr || dieId == nullptr) {
         return HCCL_E_PTR;
@@ -379,6 +380,10 @@ HcclResult SelectRoute(HcclComm comm, uint32_t rank, uint32_t peer,
 
     const PathCandidate &selected = candidates[routeIndex];
     const CommLink &selectedLink = selected.link;
+    if (requireDirect && selectedLink.linkAttr.hop != 1) {
+        std::fprintf(stderr, "[A5 CCU URMA] default SDK route is not hop=1 direct\n");
+        return HCCL_E_PARA;
+    }
     const EndpointInfo selectedInfo = QueryEndpointInfo(comm, rank, selectedLink.srcEndpointDesc);
     status = selectedInfo.dieStatus;
     if (status != HCCL_SUCCESS) {
@@ -816,8 +821,8 @@ HcclResult GetRouteResources(HcclComm comm, aclrtStream stream,
     }
     const bool explicitPlan = plan != nullptr;
     if (explicitPlan) {
-        if (plan->relayManifest.empty() ||
-            plan->weights.size() < (plan->includeDiscoveredRoute ? 2U : 1U) ||
+        if ((plan->relayManifest.empty() && (!plan->includeDiscoveredRoute || plan->weights.size() != 1U)) ||
+            plan->weights.size() < (plan->includeDiscoveredRoute && !plan->relayManifest.empty() ? 2U : 1U) ||
             plan->weights.size() > MAX_EXPLICIT_PATHS ||
             std::any_of(plan->weights.begin(), plan->weights.end(),
                         [](uint32_t value) { return value == 0U; })) {
@@ -936,7 +941,7 @@ HcclResult GetRouteResources(HcclComm comm, aclrtStream stream,
             uint32_t directDie = 0;
             std::string directUid;
             status = SelectRoute(comm, rank, 1U - rank, baseRoute,
-                                 &selectedDescs[0], &directDie, &directUid);
+                                 &selectedDescs[0], &directDie, &directUid, false, false, true);
             if (status != HCCL_SUCCESS) return status;
             created.dieId = directDie;
             created.routeIndices.push_back(baseRoute);
@@ -1018,7 +1023,8 @@ HcclResult GetRouteResources(HcclComm comm, aclrtStream stream,
             uint32_t dieId = 0;
             std::string pathUid;
             status = SelectRoute(comm, rank, 1U - rank, routeIndices[i],
-                                 &selectedDescs[i], &dieId, &pathUid);
+                                 &selectedDescs[i], &dieId, &pathUid, false,
+                                 !explicitPlan, explicitPlan && plan->includeDiscoveredRoute);
             if (status != HCCL_SUCCESS) {
                 return status;
             }
@@ -1031,12 +1037,13 @@ HcclResult GetRouteResources(HcclComm comm, aclrtStream stream,
             }
             created.pathUids.push_back(pathUid);
         }
-        status = ParseWeights(routeIndices.size(), &created.weights);
+        if (explicitPlan) { created.weights = plan->weights; status = HCCL_SUCCESS; }
+        else status = ParseWeights(routeIndices.size(), &created.weights);
         if (status != HCCL_SUCCESS) {
             std::fprintf(stderr, "[A5 CCU URMA] A5_CCU_PATH_WEIGHTS must contain one positive integer per selected path\n");
             return status;
         }
-        if (selectedDescs.size() == 1) {
+        if (selectedDescs.size() == 1 && !explicitPlan) {
             status = ApplyChannelDescMutation(comm, rank, 1U - rank, routeIndices.front(),
                                               &selectedDescs.front(), &created.dieId);
             if (status != HCCL_SUCCESS) return status;
@@ -1047,6 +1054,12 @@ HcclResult GetRouteResources(HcclComm comm, aclrtStream stream,
         }
     }
 
+    if (explicitPlan && plan->includeDiscoveredRoute) {
+        const auto local = CommAddrToString(selectedDescs.front().localEndpoint.commAddr);
+        const auto remote = CommAddrToString(selectedDescs.front().remoteEndpoint.commAddr);
+        created.directLocalEid = local.substr(local.find(",raw=") + 5);
+        created.directRemoteEid = remote.substr(remote.find(",raw=") + 5);
+    }
     std::printf("[A5 CCU URMA][rank=%u] acquire main CCU thread begin\n", rank);
     std::fflush(stdout);
     // Public Query may lazily initialize the communicator-owned instance.

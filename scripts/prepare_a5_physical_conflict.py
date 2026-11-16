@@ -12,6 +12,7 @@ import shutil
 from a5_ccu_machine_topology import add_machine_arguments, load_machine, relay_candidates
 from a5_physical_resources import PhysicalInventory, row_links
 from resolve_a5_explicit_multirelay_eids import FIELDS, csv_ints
+from a5_balanced_relay_plan import balanced_plan
 
 
 def catalogs(entries, edges, devices, relays, layer, inventory):
@@ -59,21 +60,23 @@ def main():
     parser.add_argument('--managed-devices', default='0,1,2,3,4,5,6,7')
     parser.add_argument('--scenario', choices=['shared', 'disjoint'], required=True)
     parser.add_argument('--a-devices', default='2,3')
-    parser.add_argument('--a-relays', default='0,1')
+    parser.add_argument('--a-relays', default='auto', help='auto maximizes uniform relay count; none means direct-only')
     parser.add_argument('--b-devices', help='default shared=0,1; disjoint=4,5')
-    parser.add_argument('--b-relays', help='default shared=2,3; disjoint=6,7')
+    parser.add_argument('--b-relays', default='auto', help='auto, none, or explicit candidate pool')
     parser.add_argument('--output-dir', required=True, type=Path)
     args = parser.parse_args()
     try:
         managed = csv_ints(args.managed_devices, '--managed-devices', require_unique=True)
         a = csv_ints(args.a_devices, '--a-devices', require_unique=True)
         b = csv_ints(args.b_devices or ('0,1' if args.scenario == 'shared' else '4,5'), '--b-devices', require_unique=True)
-        ra = csv_ints(args.a_relays, '--a-relays', require_unique=True)
-        rb = csv_ints(args.b_relays or ('2,3' if args.scenario == 'shared' else '6,7'), '--b-relays', require_unique=True)
+        def pool(value, endpoints):
+            return sorted(set(managed) - set(endpoints)) if value == 'auto' else (
+                [] if value == 'none' else csv_ints(value, '--relays', require_unique=True))
+        ra, rb = pool(args.a_relays, a), pool(args.b_relays, b)
         if len(managed) != 8 or len(a) != 2 or len(b) != 2 or set(a) & set(b):
             raise ValueError('need eight managed cards and disjoint pairs of worker endpoints')
         for endpoints, relays in [(a, ra), (b, rb)]:
-            if len(relays) not in (1, 2) or set(endpoints) & set(relays) or not set(endpoints + relays) <= set(managed):
+            if len(relays) > 6 or set(endpoints) & set(relays) or not set(endpoints + relays) <= set(managed):
                 raise ValueError('invalid endpoint/relay card roles')
         out = args.output_dir.resolve()
         out.mkdir(parents=True, exist_ok=True)
@@ -83,20 +86,24 @@ def main():
         entries, edges, provenance = load_machine(args, set(managed))
         shutil.copyfile(provenance['topology_json'], out / 'topology.json')
         inventory = PhysicalInventory(out / 'topology.json', out / 'provenance.json')
-        ac = catalogs(entries, edges, a, ra, args.net_layer, inventory)
-        bc = catalogs(entries, edges, b, rb, args.net_layer, inventory)
-        ar, br, overlap = choose(ac, bc, args.scenario == 'shared')
+        pa = balanced_plan(entries, edges, a, managed, args.net_layer, inventory, ra)
+        pb = balanced_plan(entries, edges, b, managed, args.net_layer, inventory, rb)
+        ar, br = pa['pairs'][0]['relays'], pb['pairs'][0]['relays']
+        overlap = sorted({link for row in ar for link in row_links(row)} & {link for row in br for link in row_links(row)})
+        if bool(overlap) != (args.scenario == 'shared'):
+            raise ValueError('maximal balanced plans do not satisfy requested directed relay overlap; adjust explicit pools/ports')
+        ra, rb = [r['relay_phy'] for r in ar], [r['relay_phy'] for r in br]
         for name, rows in [('a', ar), ('b', br)]:
             (out / (name + '.tsv')).write_text('\t'.join(FIELDS) + '\n' +
                 ''.join('\t'.join(str(row[field]) for field in FIELDS) + '\n' for row in rows))
-        config = dict(resource_mode='physical_link', expectation=args.scenario, managed_devices=managed,
+        config = dict(resource_mode='directed_link', expectation=args.scenario, managed_devices=managed,
                       topology_json='topology.json', provenance_json='provenance.json', jobs=[
                           dict(name='a', devices=a, relay_phys=ra, relay_manifest='a.tsv', policy='mixed'),
                           dict(name='b', devices=b, relay_phys=rb, relay_manifest='b.tsv', policy='mixed')])
         (out / 'config.json').write_text(json.dumps(config, indent=2))
         (out / 'selection.json').write_text(json.dumps(dict(shared_payload_links=overlap,
             a_paths=[row_links(r) for r in ar], b_paths=[row_links(r) for r in br],
-            candidate_catalogs=[len(ac), len(bc)]), indent=2))
+            balanced_plans=[pa, pb]), indent=2))
         print('CONFIG=' + str(out / 'config.json'))
         print(json.dumps(dict(shared_payload_links=overlap), indent=2))
         if args.scenario == 'shared' and not overlap:
