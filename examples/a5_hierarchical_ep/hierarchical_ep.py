@@ -14,11 +14,17 @@ import torch_npu  # noqa: F401
 
 class HierarchicalEP:
     def __init__(self, tokens, width, topk, groups, nodes, dies=None, capacity=None,
-                 max_paths=8, enable_l1=False, manifest=None, library=None):
+                 max_paths=8, enable_l1=False, manifest=None, library=None,
+                 dispatch_dtype=torch.float32, combine_dtype=torch.float32):
         if not dist.is_initialized() or dist.get_backend() != "gloo":
             raise ValueError("initialize the Gloo control process group first")
         self.rank, self.world = dist.get_rank(), dist.get_world_size()
         self.device = torch.device("npu", torch.npu.current_device())
+        dtype_ids = {torch.float32: 0, torch.bfloat16: 1, torch.float8_e4m3fn: 2}
+        if dispatch_dtype not in dtype_ids or combine_dtype not in (torch.float32, torch.bfloat16):
+            raise ValueError("dispatch supports FP32/BF16/MXFP8 E4M3FN; combine supports FP32/BF16")
+        self.dispatch_dtype, self.combine_dtype = dispatch_dtype, combine_dtype
+        self.expert_scales = None
         self.tokens, self.width, self.topk = tokens, width, topk
         self.capacity = capacity or self.world * tokens * topk
         self.stream = torch.npu.current_stream()
@@ -31,8 +37,9 @@ class HierarchicalEP:
         self.lib.hep_last_error.restype = C.c_char_p
         self.lib.hep_root_bytes.restype = u
         self.lib.hep_get_root.argtypes = [p]
-        self.lib.hep_create.argtypes = [u]*6 + [p]*3 + [u]*2 + [C.c_char_p, p, p, p]
-        self.lib.hep_dispatch.argtypes = [p]*10
+        self.lib.hep_create_v2.argtypes = [u]*6 + [p]*3 + [u]*2 + [C.c_char_p, p, p, u, u, p]
+        self.lib.hep_dispatch_v2.argtypes = [p]*12
+        self.lib.hep_record_bytes.argtypes = [p, p]
         self.lib.hep_combine.argtypes = [p]*4 + [u, p]
         self.lib.hep_synchronize.argtypes = [p, p]
         self.lib.hep_debug_plan.argtypes = [p, p]
@@ -50,9 +57,10 @@ class HierarchicalEP:
             dist.broadcast_object_list(payload, src=0)
             C.memmove(root, payload[0], len(payload[0]))
             roots.append(root)
-        self._check(self.lib.hep_create(self.rank, self.world, tokens, width, topk,
+        self._check(self.lib.hep_create_v2(self.rank, self.world, tokens, width, topk,
                     self.capacity, *arrays, max_paths, int(enable_l1),
-                    str(manifest).encode() if manifest else None, *roots, C.byref(self.handle)))
+                    str(manifest).encode() if manifest else None, *roots,
+                    dtype_ids[dispatch_dtype], dtype_ids[combine_dtype], C.byref(self.handle)))
 
     def _check(self, code):
         if code:
@@ -79,29 +87,72 @@ class HierarchicalEP:
         self.stream.synchronize()
         return self.stream.npu_stream
 
-    def dispatch(self, hidden, ranks, experts, weights, l1_background=None):
+    def dispatch(self, hidden, ranks, experts, weights, l1_background=None, *, dynamic_scale=None):
+        """Dispatch; MXFP8 scales are also available as self.expert_scales.
+
+        BF16/FP16/FP32 input to an MXFP8 handle is quantized by the official
+        device op (block_size=32, scale_alg=0). Prequantized FP8 requires scale.
+        Nonquantized handles copy payload bits without conversion.
+        """
         if self.active:
             raise RuntimeError("combine must consume the preceding dispatch")
-        args = [self._tensor(hidden, (self.tokens, self.width), torch.float32),
+        scale_ptr = 0
+        self.expert_scales = None
+        if self.dispatch_dtype == torch.float8_e4m3fn:
+            self._tensor(hidden, (self.tokens, self.width), hidden.dtype)
+            if hidden.dtype != torch.float8_e4m3fn:
+                if hidden.dtype not in (torch.bfloat16, torch.float16, torch.float32) or dynamic_scale is not None:
+                    raise ValueError("MX quantization requires floating input without preexisting scales")
+                hidden, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
+                    hidden, dst_type=torch.float8_e4m3fn, block_size=32, scale_alg=0)
+            if dynamic_scale is None:
+                raise ValueError("prequantized FP8 input requires E8M0 dynamic_scale")
+            scale_dtype = getattr(torch, "float8_e8m0fnu", None)
+            if dynamic_scale.dtype not in (torch.uint8, scale_dtype):
+                raise ValueError("MX scales must contain raw E8M0 bytes, not FP32 scales")
+            pairs = (self.width+63)//64
+            if not dynamic_scale.is_contiguous() or tuple(dynamic_scale.shape) not in (
+                    (self.tokens, pairs, 2), (self.tokens, pairs*2)):
+                raise ValueError("MX scale layout must be [T,ceil(H/64),2] or its flattened last two axes")
+            dynamic_scale = dynamic_scale.view(torch.uint8).reshape(self.tokens, pairs, 2)
+            scale_ptr = self._tensor(dynamic_scale, (self.tokens, pairs, 2), torch.uint8)
+            self.expert_scales = torch.zeros((self.capacity, pairs, 2), dtype=torch.uint8, device=self.device)
+            self.pending.append(self.expert_scales)
+            # Allocate through byte storage; no FP8 fill arithmetic is needed.
+            output = torch.zeros((self.capacity, self.width), dtype=torch.uint8, device=self.device).view(self.dispatch_dtype)
+        else:
+            if dynamic_scale is not None:
+                raise ValueError("scales are only accepted for MXFP8 dispatch")
+            output = torch.zeros((self.capacity, self.width), dtype=self.dispatch_dtype, device=self.device)
+        args = [self._tensor(hidden, (self.tokens, self.width), self.dispatch_dtype),
                 self._tensor(ranks, (self.tokens, self.topk), torch.int32),
                 self._tensor(experts, (self.tokens, self.topk), torch.int32),
                 self._tensor(weights, (self.tokens, self.topk), torch.float32),
                 self._background(l1_background)]
-        output = torch.zeros((self.capacity, self.width), dtype=torch.float32, device=self.device)
         ids = torch.zeros(self.capacity, dtype=torch.int32, device=self.device)
         count = torch.zeros(1, dtype=torch.int64, device=self.device)
         self.pending.extend((output, ids, count))
-        self._check(self.lib.hep_dispatch(self.handle, self._stream(), *args,
-                                         output.data_ptr(), ids.data_ptr(), count.data_ptr()))
+        self._check(self.lib.hep_dispatch_v2(self.handle, self._stream(), *args,
+                    output.data_ptr(), ids.data_ptr(), count.data_ptr(), scale_ptr,
+                    self.expert_scales.data_ptr() if self.expert_scales is not None else 0))
         self.active = True
         return output, ids, count
+
+    def dispatch_with_scales(self, *args, **kwargs):
+        output, ids, count = self.dispatch(*args, **kwargs)
+        return output, ids, count, self.expert_scales
+
+    def record_bytes(self):
+        sizes = (C.c_uint64*3)()
+        self._check(self.lib.hep_record_bytes(self.handle, sizes))
+        return dict(zip(("dispatch", "combine", "fp32_accumulator"), sizes))
 
     def combine(self, expert_output, l1_background=None, already_weighted=False):
         if not self.active:
             raise RuntimeError("dispatch required")
-        ptr = self._tensor(expert_output, (self.capacity, self.width), torch.float32)
+        ptr = self._tensor(expert_output, (self.capacity, self.width), self.combine_dtype)
         background = self._background(l1_background)
-        output = torch.zeros((self.tokens, self.width), dtype=torch.float32, device=self.device)
+        output = torch.zeros((self.tokens, self.width), dtype=self.combine_dtype, device=self.device)
         self.pending.append(output)
         self._check(self.lib.hep_combine(self.handle, self._stream(), ptr, background,
                                         int(already_weighted), output.data_ptr()))

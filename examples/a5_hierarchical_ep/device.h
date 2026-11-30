@@ -12,9 +12,9 @@ struct Device {
 };
 }
 extern "C" void hep_pack_launch(void*, hep::Device, uint32_t, uint64_t,
-    uint64_t, uint64_t, uint64_t, uint64_t, uint32_t);
+    uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t);
 extern "C" void hep_plan_launch(void*, hep::Device);
-extern "C" void hep_finish_launch(void*, hep::Device, uint32_t, uint64_t, uint64_t, uint64_t);
+extern "C" void hep_finish_launch(void*, hep::Device, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t);
 extern "C" void hep_submit_launch(void*, hep::Device, uint32_t, uint64_t);
 extern "C" void hep_wait_launch(void*, hep::Device, uint64_t, uint64_t);
 

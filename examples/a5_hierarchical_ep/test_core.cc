@@ -20,9 +20,11 @@ struct Rank {
     std::vector<float> input,weights,expertInput,expertOutput,output;
     std::vector<int32_t> routes,experts,ids;
     uint64_t valid=0;
-    Rank(uint32_t rank,uint32_t world,uint32_t groupSize,uint32_t capacity=0)
-        : c{rank,world,3,7,6,capacity?capacity:world*3*6,3,world*world+2*world} {
-        send.resize(c.capacity*hep::Stride(c));recv.resize(send.size());accum.resize(send.size());
+    Rank(uint32_t rank,uint32_t world,uint32_t groupSize,uint32_t capacity=0,uint32_t width=7,
+         uint32_t dispatchType=hep::Fp32,uint32_t combineType=hep::Fp32)
+        : c{rank,world,3,width,6,capacity?capacity:world*3*6,3,world*world+2*world,dispatchType,combineType} {
+        send.resize(c.capacity*std::max(hep::Stride(c),hep::CombineStride(c)));recv.resize(send.size());
+        accum.resize(c.capacity*hep::AccumStride(c));
         counts.resize(world+3);matrix.resize(world*(world+3));offsets.resize(2*world);
         loads.resize(c.resources);index.resize(world*c.tokens);groups.resize(world);
         capacities.resize(c.resources,1000);mapping.resize(c.capacity);choices.resize(world*world);
@@ -53,12 +55,12 @@ void Exchange(std::vector<Rank>& ranks) {
     for(uint32_t s=0;s<world;++s) for(uint32_t d=0;d<world;++d) {
         auto& src=ranks[s];auto& dst=ranks[d];
         const auto choice=src.choices[s*world+d];
-        Check(choice.directBytes+choice.relayBytes==(src.state.error?0:src.counts[d]*hep::Stride(src.c)),"split coverage");
+        Check(choice.directBytes+choice.relayBytes==(src.state.error?0:src.counts[d]*hep::WireStride(src.c,src.state.phase)),"split coverage");
         Check(choice.directBytes%64==0&&choice.relayBytes%64==0,"split alignment");
         const uint64_t bytes=choice.directBytes+choice.relayBytes;
         if(!bytes||s==d) continue;
-        const auto* from=src.send.data()+src.offsets[d]*hep::Stride(src.c);
-        auto* to=dst.recv.data()+dst.offsets[world+s]*hep::Stride(dst.c);
+        const auto* from=src.send.data()+src.offsets[d]*hep::WireStride(src.c,src.state.phase);
+        auto* to=dst.recv.data()+dst.offsets[world+s]*hep::WireStride(dst.c,dst.state.phase);
         std::copy(from,from+choice.directBytes,to);
         std::copy(from+choice.directBytes,from+bytes,to+choice.directBytes);
     }
@@ -118,6 +120,102 @@ void Case(uint32_t world,uint32_t groupSize,bool weighted) {
         }
     }
     std::printf("CORE_PASS world=%u group_size=%u weighted=%u\n",world,groupSize,weighted);
+}
+float RoundCombine(float x,uint32_t type) {
+    return type==hep::Bf16?hep::FloatFromBits(uint32_t(hep::ToBf16(x))<<16):x;
+}
+float ExpertValue(uint32_t source,uint32_t token,uint32_t expert,uint32_t destination,uint32_t j) {
+    return (float(source)*.017F-float(token)*.023F+float(expert)*.11F-float(destination)*.007F)*(j%5+1);
+}
+void DTypes(uint32_t world,uint32_t groupSize,uint32_t width,uint32_t dispatchType,uint32_t combineType,bool weighted=false) {
+    std::vector<Rank> ranks;
+    for(uint32_t r=0;r<world;++r) ranks.emplace_back(r,world,groupSize,0,width,dispatchType,combineType);
+    std::vector<std::vector<uint8_t>> source(world),scale(world),expanded(world),outScale(world),expert(world),output(world);
+    for(uint32_t epoch=0;epoch<2;++epoch) {
+    for(auto& r:ranks) {
+        auto id=r.c.rank;
+        source[id].resize(r.c.tokens*hep::DispatchBytes(r.c));
+        scale[id].resize(r.c.tokens*hep::ScaleBytes(r.c));
+        expanded[id].resize(r.c.capacity*hep::DispatchBytes(r.c));
+        outScale[id].resize(r.c.capacity*hep::ScaleBytes(r.c));
+        expert[id].resize(uint64_t(r.c.capacity)*width*hep::TypeBytes(combineType));
+        output[id].resize(uint64_t(r.c.tokens)*width*hep::TypeBytes(combineType));
+        // Transport must preserve every bit, including FP8 signed zero and NaN encodings.
+        for(uint32_t i=0;i<source[id].size();++i) source[id][i]=uint8_t(i+id*37+epoch);
+        for(uint32_t i=0;i<scale[id].size();++i) scale[id][i]=uint8_t(i+id*11+epoch);
+        for(uint32_t t=0;t<r.c.tokens;++t) for(uint32_t k=0;k<r.c.topk;++k) {
+            auto i=t*r.c.topk+k;
+            r.routes[i]=(id*3+t+k/2+epoch)%world;r.experts[i]=k%3;r.weights[i]=float(k+1)*.03125F;
+        }
+        hep::PackDispatch(r.c,r.mem(),source[id].data(),r.routes.data(),r.experts.data(),r.weights.data(),scale[id].data());
+        hep::EndPack(r.c,r.mem(),nullptr);
+    }
+    Exchange(ranks);
+    for(auto& r:ranks) {hep::PackExpand(r.c,r.mem());hep::EndPack(r.c,r.mem(),nullptr);}
+    Exchange(ranks);
+    for(auto& r:ranks) {
+        auto id=r.c.rank;
+        hep::Expand(r.c,r.mem(),expanded[id].data(),r.ids.data(),&r.valid,outScale[id].data());
+        Check(!r.state.error,"mixed dtype dispatch error");
+        for(uint32_t row=0;row<r.valid;++row) {
+            const auto map=r.mapping[row];
+            auto bytes=hep::DispatchBytes(r.c),scales=hep::ScaleBytes(r.c);
+            Check(std::equal(expanded[id].begin()+row*bytes,expanded[id].begin()+(row+1)*bytes,
+                             source[map.source].begin()+map.token*bytes),"dispatch raw payload bit preservation");
+            if(scales) Check(std::equal(outScale[id].begin()+row*scales,outScale[id].begin()+(row+1)*scales,
+                             scale[map.source].begin()+map.token*scales),"MX scale follows each token/expert row");
+            for(uint32_t j=0;j<width;++j)
+                hep::StoreNumber(expert[id].data(),uint64_t(row)*width+j,combineType,
+                    ExpertValue(map.source,map.token,map.expert,id,j)*(weighted?map.weight:1.0F));
+        }
+        hep::PackCombine(r.c,r.mem(),expert[id].data(),weighted);hep::EndPack(r.c,r.mem(),nullptr);
+    }
+    Exchange(ranks);
+    for(auto& r:ranks) {hep::PackReturn(r.c,r.mem());hep::EndPack(r.c,r.mem(),nullptr);}
+    Exchange(ranks);
+    for(auto& r:ranks) {
+        hep::Finish(r.c,r.mem(),output[r.c.rank].data());Check(!r.state.error,"mixed dtype combine error");
+        for(uint32_t t=0;t<r.c.tokens;++t) for(uint32_t j=0;j<width;++j) {
+            std::vector<float> primary(world,0);
+            for(uint32_t d=0;d<world;++d) {
+                bool seen=false;float local=0;uint32_t target=world;
+                for(uint32_t k=0;k<r.c.topk;++k) {
+                    const auto i=t*r.c.topk+k;
+                    if(target==world&&uint32_t(r.routes[i])/groupSize==d/groupSize) target=r.routes[i];
+                    if(uint32_t(r.routes[i])==d) {
+                        seen=true;
+                        const float y=ExpertValue(r.c.rank,t,r.experts[i],d,j);
+                        local+=weighted?RoundCombine(y*r.weights[i],combineType):RoundCombine(y,combineType)*r.weights[i];
+                    }
+                }
+                if(seen) primary[target]+=RoundCombine(local,combineType);
+            }
+            float result=0;
+            for(auto value:primary) result+=RoundCombine(value,combineType);
+            result=RoundCombine(result,combineType);
+            const float actual=hep::LoadNumber(output[r.c.rank].data(),uint64_t(t)*width+j,combineType);
+            Check(std::abs(actual-result)<1e-5,"independent hierarchical rounding oracle");
+        }
+    }
+    }
+    std::printf("DTYPE_PASS world=%u group=%u width=%u dispatch=%u combine=%u bytes=%lu/%lu\n",
+        world,groupSize,width,dispatchType,combineType,hep::Stride(ranks[0].c),hep::CombineStride(ranks[0].c));
+}
+void Bf16Bits() {
+    Check(hep::ToBf16(hep::FloatFromBits(0x3f808000))==0x3f80,"BF16 tie rounds down to even");
+    Check(hep::ToBf16(hep::FloatFromBits(0x3f818000))==0x3f82,"BF16 tie rounds up to even");
+    Check(hep::ToBf16(hep::FloatFromBits(0x80000000))==0x8000,"BF16 signed zero");
+    Check(hep::ToBf16(hep::FloatFromBits(0x7f800000))==0x7f80,"BF16 infinity");
+    Check((hep::ToBf16(hep::FloatFromBits(0x7f800001))&0x7f)==0x40,"BF16 NaN cannot become infinity");
+    for(uint32_t b=0;b<65536;++b) {
+        if((b&0x7fff)>0x7f80) continue;
+        Check(hep::ToBf16(hep::FloatFromBits(b<<16))==b,"all non-NaN BF16 encodings round trip");
+    }
+    Rank r(0,8,4,0,5120,hep::Fp8E4m3,hep::Bf16);
+    Check(hep::ScaleBytes(r.c)==160&&hep::Stride(r.c)==5376&&hep::CombineStride(r.c)==10304,
+          "FP8+MX scales and BF16 use distinct actual wire sizes");
+    hep::PackDispatch(r.c,r.mem(),r.input.data(),r.routes.data(),r.experts.data(),r.weights.data());
+    Check(r.state.error==hep::BadRoute,"FP8 without scales rejected");
 }
 void Schedules() {
     for(uint32_t world:{2U,3U,8U,17U,32U,64U,128U}) {
@@ -191,7 +289,13 @@ int main() {
         for(uint32_t world:{2U,3U,8U,17U,32U,64U,128U}) {
             Case(world,1,false);Case(world,world<8?2:8,false);
         }
-        Case(8,4,true);Case(8,2,false);Invalid();Budget();Schedules();
+        Case(8,4,true);Case(8,2,false);Invalid();Budget();Schedules();Bf16Bits();
+        for(uint32_t d:{hep::Fp32,hep::Bf16,hep::Fp8E4m3}) for(uint32_t c:{hep::Fp32,hep::Bf16}) {
+            DTypes(8,4,65,d,c);DTypes(32,8,128,d,c);
+        }
+        for(uint32_t width:{7U,32U,64U,129U}) DTypes(8,2,width,hep::Fp8E4m3,hep::Bf16);
+        DTypes(8,4,128,hep::Fp8E4m3,hep::Bf16,true);
+        DTypes(32,8,65,hep::Bf16,hep::Bf16,true);
         std::puts("CPU_SUITE PASS (routing/planning only; no hardware execution)");
         return 0;
     } catch(const std::exception& e) {std::fprintf(stderr,"CPU_FAIL %s\n",e.what());return 1;}

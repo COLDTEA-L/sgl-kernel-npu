@@ -24,6 +24,36 @@ def fixture(rank, world, tokens, width, topk, epoch, mode):
     return x, routes.int(), experts, weights
 
 
+def dequantize(payload, scales, width):
+    values = payload.float()
+    if scales is not None:
+        factors = torch.exp2(scales.reshape(scales.shape[0], -1).float()-127)
+        values = values * factors.repeat_interleave(32, dim=-1)[:, :width]
+    return values
+
+
+def reference_combine(x, routes, experts, weights, world, group_size, dtype):
+    # Independent hierarchical oracle, including both BF16 wire rounding points.
+    result = torch.zeros_like(x)
+    for t in range(x.shape[0]):
+        primary = {}
+        for d in range(world):
+            local = torch.zeros_like(x[t])
+            present = False
+            for k in range(routes.shape[1]):
+                if int(routes[t, k]) == d:
+                    present = True
+                    value = (x[t]*(int(experts[t, k])+1)+d*.25).to(dtype).float()
+                    local += value * weights[t, k]
+            if present:
+                owner = next(int(r) for r in routes[t] if int(r)//group_size == d//group_size)
+                primary.setdefault(owner, torch.zeros_like(x[t]))
+                primary[owner] += local.to(dtype).float()
+        for owner in sorted(primary):
+            result[t] += primary[owner].to(dtype).float()
+    return result.to(dtype)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--group-size", type=int, default=8)
@@ -39,7 +69,14 @@ def main():
     p.add_argument("--require-multipath", action="store_true")
     p.add_argument("--background-bytes", type=int, default=0)
     p.add_argument("--inject", choices=("invalid_rank", "capacity"))
+    p.add_argument("--dispatch-dtype", choices=("fp32", "bf16", "mxfp8"), default="fp32")
+    p.add_argument("--combine-dtype", choices=("fp32", "bf16"), default="fp32")
+    p.add_argument("--prequantized", action="store_true", help="pass FP8+scale instead of BF16 to the MX dispatch adapter")
     args = p.parse_args()
+    if args.prequantized and args.dispatch_dtype != "mxfp8":
+        p.error("--prequantized requires --dispatch-dtype mxfp8")
+    dtypes = dict(fp32=torch.float32, bf16=torch.bfloat16, mxfp8=torch.float8_e4m3fn)
+    dispatch_dtype, combine_dtype = dtypes[args.dispatch_dtype], dtypes[args.combine_dtype]
     if min(args.group_size, args.ranks_per_node, args.iterations) <= 0 or args.background_bytes < 0:
         p.error("positive group sizes/iterations and nonnegative background required")
     local = int(os.environ["LOCAL_RANK"])
@@ -51,13 +88,17 @@ def main():
                         nodes=[r//args.ranks_per_node for r in range(world)],
                         dies=[args.die]*world, max_paths=args.max_paths,
                         capacity=1 if args.inject == "capacity" else None,
-                        enable_l1=args.enable_l1, manifest=args.manifest)
+                        enable_l1=args.enable_l1, manifest=args.manifest,
+                        dispatch_dtype=dispatch_dtype, combine_dtype=combine_dtype)
+    print("HEP_DTYPE_PROFILE", json.dumps(dict(rank=rank, dispatch=args.dispatch_dtype,
+          combine=args.combine_dtype, record_bytes=ep.record_bytes())), flush=True)
     background = torch.tensor([args.background_bytes]*2, dtype=torch.int64, device="npu")
     relay_total = 0
     if args.inject:
         data = list(fixture(rank, world, args.tokens, args.width, args.topk, 0, "spread"))
         if args.inject == "invalid_rank" and rank == 0:
             data[1][0, 0] = world
+        data[0] = data[0].to(torch.bfloat16 if args.dispatch_dtype == "mxfp8" else dispatch_dtype)
         ep.dispatch(*(v.npu() for v in data))
         caught = 0
         try:
@@ -78,34 +119,54 @@ def main():
     for epoch in range(args.iterations):
         mode = ("spread", "hot", "local")[epoch % 3]
         x, routes, experts, weights = fixture(rank, world, args.tokens, args.width, args.topk, epoch, mode)
-        received, ids, count = ep.dispatch(*(v.npu() for v in (x, routes, experts, weights)),
-                                           l1_background=background)
+        if args.dispatch_dtype == "mxfp8":
+            # Different block magnitudes detect lost, swapped or incorrectly flattened scales.
+            x = x * torch.exp2((torch.arange(args.width)//32 % 5).float()-2)
+            input_npu = x.to(torch.bfloat16).npu()
+            baseline, source_scale = torch_npu.npu_dynamic_mx_quant(
+                input_npu, dst_type=torch.float8_e4m3fn, block_size=32, scale_alg=0)
+        else:
+            input_npu = x.to(dispatch_dtype).npu()
+            baseline, source_scale = input_npu, None
+        payload_cpu = baseline.view(torch.uint8).cpu()
+        scales_cpu = source_scale.view(torch.uint8).reshape(args.tokens, -1).cpu() if source_scale is not None else None
+        source_values = dequantize(baseline.cpu(), scales_cpu, args.width)
+        inventories = [None]*world
+        # Test oracle only: the operator never uses this host inventory to plan.
+        dist.all_gather_object(inventories, (payload_cpu, scales_cpu, routes, experts))
+        input_scale = source_scale if args.prequantized else None
+        actual_input = baseline if args.prequantized else input_npu
+        received, ids, count, received_scale = ep.dispatch_with_scales(
+            actual_input, routes.npu(), experts.npu(), weights.npu(),
+            l1_background=background, dynamic_scale=input_scale)
         dispatch_status = ep.synchronize()
         dispatch_plan = ep.debug_plan()
-        expected_rows = []
-        expected_ids = []
-        for source in range(world):
-            sx, sr, se, _ = fixture(source, world, args.tokens, args.width, args.topk, epoch, mode)
+        expected = []
+        for payload, scales, sr, se in inventories:
             for t in range(args.tokens):
                 for k in range(args.topk):
                     if int(sr[t, k]) == rank:
-                        expected_rows.append(tuple(sx[t].tolist()))
-                        expected_ids.append(int(se[t, k]))
+                        expected.append((int(se[t, k]), *payload[t].tolist(),
+                                         *(scales[t].tolist() if scales is not None else [])))
         n = int(count.cpu().item())
-        actual = sorted((int(e), *row) for e, row in zip(ids[:n].cpu().tolist(), received[:n].cpu().tolist()))
-        expected = sorted((e, *row) for e, row in zip(expected_ids, expected_rows))
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        y = received * (ids.float()[:, None]+1) + rank*.25
+        received_bytes = received[:n].view(torch.uint8).cpu().tolist()
+        scale_rows = received_scale[:n].reshape(n, (args.width+63)//64*2).cpu().tolist() if received_scale is not None else [[]]*n
+        actual = sorted((int(e), *row, *scale) for e, row, scale in
+                        zip(ids[:n].cpu().tolist(), received_bytes, scale_rows))
+        assert actual == sorted(expected), "payload/scale byte mismatch or expert multiplicity mismatch"
+        values = dequantize(received, received_scale, args.width)
+        y = (values*(ids.float()[:, None]+1)+rank*.25).to(combine_dtype)
         output = ep.combine(y, l1_background=background)
         status = ep.synchronize()
-        reference = torch.zeros_like(x)
-        for k in range(args.topk):
-            reference += (x * (experts[:, k:k+1]+1) + routes[:, k:k+1]*.25) * weights[:, k:k+1]
-        torch.testing.assert_close(output.cpu(), reference, rtol=2e-5, atol=2e-5)
+        reference = reference_combine(source_values, routes, experts, weights, world, args.group_size, combine_dtype)
+        torch.testing.assert_close(output.cpu().float(), reference.float(),
+                                   rtol=.008 if combine_dtype == torch.bfloat16 else 2e-5,
+                                   atol=.015625 if combine_dtype == torch.bfloat16 else 2e-5)
         relay_total += status["relay_flows"]
         dist.barrier()
         print("HEP_ITER_PASS", json.dumps(dict(rank=rank, world=world, group_size=args.group_size,
-              epoch=epoch, mode=mode, valid_experts=n, dispatch=dispatch_status,
+              epoch=epoch, mode=mode, valid_experts=n, dispatch_dtype=args.dispatch_dtype,
+              combine_dtype=args.combine_dtype, prequantized=args.prequantized, dispatch=dispatch_status,
               dispatch_plan=dispatch_plan, final=status)), flush=True)
     total = torch.tensor(relay_total, dtype=torch.int64)
     dist.all_reduce(total)
@@ -114,7 +175,7 @@ def main():
     ep.close()
     dist.barrier()
     if rank == 0:
-        print(f"HEP_DISTRIBUTED_PASS world={world} group_size={args.group_size} alternate_flows={total.item()}", flush=True)
+        print(f"HEP_DISTRIBUTED_PASS world={world} group_size={args.group_size} dispatch={args.dispatch_dtype} combine={args.combine_dtype} alternate_flows={total.item()}", flush=True)
     dist.destroy_process_group()
 
 

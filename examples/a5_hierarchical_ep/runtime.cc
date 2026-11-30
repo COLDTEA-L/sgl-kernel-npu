@@ -220,9 +220,10 @@ struct Runtime {
             Require(total<=UINT64_MAX-rounded,"arena size overflow");
             uint64_t start=total;total+=rounded;return start;
         };
-        l.send=take(uint64_t(c.capacity)*hep::Stride(c));
-        l.recv=take(uint64_t(c.capacity)*hep::Stride(c));
-        l.accum=take(uint64_t(c.capacity)*hep::Stride(c));
+        const auto wireMax=std::max(hep::Stride(c),hep::CombineStride(c));
+        l.send=take(uint64_t(c.capacity)*wireMax);
+        l.recv=take(uint64_t(c.capacity)*wireMax);
+        l.accum=take(uint64_t(c.capacity)*hep::AccumStride(c));
         l.counts=take((c.world+3)*8ULL);
         l.matrix=take(uint64_t(c.world)*(c.world+3)*8);
         l.offsets=take(c.world*2ULL*8);
@@ -408,17 +409,18 @@ struct Runtime {
 extern "C" const char* hep_last_error() {return lastError.c_str();}
 extern "C" uint32_t hep_root_bytes() {return sizeof(HcclRootInfo);}
 extern "C" int hep_get_root(void* root) {API_BEGIN CHECK(HcclGetRootInfo(static_cast<HcclRootInfo*>(root))); API_END}
-extern "C" int hep_create(uint32_t rank,uint32_t world,uint32_t tokens,uint32_t width,
+extern "C" int hep_create_v2(uint32_t rank,uint32_t world,uint32_t tokens,uint32_t width,
     uint32_t topk,uint32_t capacity,const uint32_t* groups,const uint32_t* nodes,const uint32_t* dies,
-    uint32_t maxPaths,uint32_t l1,const char* manifest,const void* root,const void* metadataRoot,void** handle) {
+    uint32_t maxPaths,uint32_t l1,const char* manifest,const void* root,const void* metadataRoot,uint32_t dispatchType,uint32_t combineType,void** handle) {
     API_BEGIN
     Require(handle&&groups&&nodes&&dies&&root&&metadataRoot,"null create argument"); *handle=nullptr;
     Require(world>=2&&rank<world&&tokens>0&&width>0&&topk>0&&capacity>0&&maxPaths>0,"invalid dimensions");
     Require(uint64_t(world)*world+2ULL*world<=UINT32_MAX,"resource index overflow");
     Require(uint64_t(world)*tokens<=UINT32_MAX/topk,"record index overflow");
     Require(16ULL+uint64_t(topk)*12+uint64_t(width)*4 < (1ULL<<32),"record size overflow");
+    Require(dispatchType<=hep::Fp8E4m3 && combineType<=hep::Bf16,"unsupported dispatch/combine dtype");
     auto runtime=std::make_unique<Runtime>(); auto& r=*runtime;
-    r.device.config={rank,world,tokens,width,topk,capacity,maxPaths,world*world+2*world};
+    r.device.config={rank,world,tokens,width,topk,capacity,maxPaths,world*world+2*world,dispatchType,combineType};
     CHECK(aclrtGetDevice(&r.deviceId));
     std::vector<uint32_t> group(groups,groups+world),node(nodes,nodes+world),die(dies,dies+world);
     for(uint32_t i=0;i<world;++i) Require(group[i]<world&&node[i]<world&&die[i]<=1,"invalid topology entry");
@@ -430,6 +432,7 @@ extern "C" int hep_create(uint32_t rank,uint32_t world,uint32_t tokens,uint32_t 
     // A fixed-size handshake detects divergent shapes before variable-size setup collectives.
     uint64_t hash=1469598103934665603ULL;
     for(auto* v:{&group,&node,&die}) for(auto x:*v) {hash^=x;hash*=1099511628211ULL;}
+    hash^=dispatchType;hash*=1099511628211ULL;hash^=combineType;hash*=1099511628211ULL;
     std::vector<uint64_t> signature{world,tokens,width,topk,capacity,maxPaths,l1,hash};
     auto signatures=r.GatherHost(signature);
     for(uint32_t p=0;p<world;++p) Require(std::equal(signature.begin(),signature.end(),signatures.begin()+p*signature.size()),"rank configuration mismatch");
@@ -453,19 +456,21 @@ extern "C" int hep_create(uint32_t rank,uint32_t world,uint32_t tokens,uint32_t 
     *handle=runtime.release();
     API_END
 }
-extern "C" int hep_dispatch(void* handle,void* stream,const void* hidden,const void* ranks,
-    const void* experts,const void* weights,const void* background,void* output,void* ids,void* count) {
+extern "C" int hep_dispatch_v2(void* handle,void* stream,const void* hidden,const void* ranks,
+    const void* experts,const void* weights,const void* background,void* output,void* ids,void* count,const void* scales,void* outputScales) {
     API_BEGIN
     Require(handle&&hidden&&ranks&&experts&&weights&&output&&ids&&count,"null dispatch argument");
     auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);r.Bind(stream);
     Require(!r.dispatched,"combine must consume the previous dispatch before reuse");
+    const bool mx=r.device.config.dispatchType==hep::Fp8E4m3;
+    Require(mx?(scales&&outputScales):(!scales&&!outputScales),"MX dispatch requires both input/output scales; unquantized dispatch requires neither");
     hep_pack_launch(stream,r.device,hep::DispatchPrimary,reinterpret_cast<uint64_t>(hidden),
         reinterpret_cast<uint64_t>(ranks),reinterpret_cast<uint64_t>(experts),reinterpret_cast<uint64_t>(weights),
-        reinterpret_cast<uint64_t>(background),0);
+        reinterpret_cast<uint64_t>(background),0,reinterpret_cast<uint64_t>(scales));
     r.Exchange(stream);
-    hep_pack_launch(stream,r.device,hep::DispatchExpand,0,0,0,0,reinterpret_cast<uint64_t>(background),0);
+    hep_pack_launch(stream,r.device,hep::DispatchExpand,0,0,0,0,reinterpret_cast<uint64_t>(background),0,0);
     r.Exchange(stream);
-    hep_finish_launch(stream,r.device,0,reinterpret_cast<uint64_t>(output),reinterpret_cast<uint64_t>(ids),reinterpret_cast<uint64_t>(count));
+    hep_finish_launch(stream,r.device,0,reinterpret_cast<uint64_t>(output),reinterpret_cast<uint64_t>(ids),reinterpret_cast<uint64_t>(count),reinterpret_cast<uint64_t>(outputScales));
     r.dispatched=true;
     API_END
 }
@@ -475,11 +480,11 @@ extern "C" int hep_combine(void* handle,void* stream,const void* output,const vo
     Require(handle&&output&&combined,"null combine argument");
     auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);r.Bind(stream);
     Require(r.dispatched,"combine requires this runtime's current dispatch");
-    hep_pack_launch(stream,r.device,hep::CombinePrimary,reinterpret_cast<uint64_t>(output),0,0,0,reinterpret_cast<uint64_t>(background),weighted);
+    hep_pack_launch(stream,r.device,hep::CombinePrimary,reinterpret_cast<uint64_t>(output),0,0,0,reinterpret_cast<uint64_t>(background),weighted,0);
     r.Exchange(stream);
-    hep_pack_launch(stream,r.device,hep::CombineReturn,0,0,0,0,reinterpret_cast<uint64_t>(background),0);
+    hep_pack_launch(stream,r.device,hep::CombineReturn,0,0,0,0,reinterpret_cast<uint64_t>(background),0,0);
     r.Exchange(stream);
-    hep_finish_launch(stream,r.device,1,reinterpret_cast<uint64_t>(combined),0,0);
+    hep_finish_launch(stream,r.device,1,reinterpret_cast<uint64_t>(combined),0,0,0);
     r.dispatched=false;
     API_END
 }
@@ -528,5 +533,24 @@ extern "C" int hep_debug_plan(void* handle,uint64_t* output) {
         const uint64_t row[]={p,choice.directBytes,choice.relayBytes,choice.path,path.kind,path.helper};
         std::copy(row,row+6,output+6*p);
     }
+    API_END
+}
+
+// Legacy entry points retain their FP32 behavior and signatures.
+extern "C" int hep_create(uint32_t rank,uint32_t world,uint32_t tokens,uint32_t width,
+    uint32_t topk,uint32_t capacity,const uint32_t* groups,const uint32_t* nodes,const uint32_t* dies,
+    uint32_t maxPaths,uint32_t l1,const char* manifest,const void* root,const void* metadataRoot,void** handle) {
+    return hep_create_v2(rank,world,tokens,width,topk,capacity,groups,nodes,dies,maxPaths,l1,
+        manifest,root,metadataRoot,hep::Fp32,hep::Fp32,handle);
+}
+extern "C" int hep_dispatch(void* handle,void* stream,const void* hidden,const void* ranks,
+    const void* experts,const void* weights,const void* background,void* output,void* ids,void* count) {
+    return hep_dispatch_v2(handle,stream,hidden,ranks,experts,weights,background,output,ids,count,nullptr,nullptr);
+}
+extern "C" int hep_record_bytes(void* handle,uint64_t* sizes) {
+    API_BEGIN
+    Require(handle&&sizes,"null record_bytes argument");
+    const auto c=static_cast<Runtime*>(handle)->device.config;
+    sizes[0]=hep::Stride(c);sizes[1]=hep::CombineStride(c);sizes[2]=hep::AccumStride(c);
     API_END
 }

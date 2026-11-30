@@ -12,7 +12,11 @@ enum Error : uint64_t { Ok, BadRoute, Capacity, BadRecord, DeviceTimeout };
 enum Stage : uint32_t { DispatchPrimary, DispatchExpand, CombinePrimary, CombineReturn };
 enum Field : uint32_t { SourceAddress, ReceiveAddress, DirectBytes, RelayBytes, PathIndex,
     Epoch, Done, XnCount };
-struct Config { uint32_t rank, world, tokens, width, topk, capacity, maxPaths, resources; };
+enum DType : uint32_t { Fp32 = 0, Bf16 = 1, Fp8E4m3 = 2 };
+struct Config {
+    uint32_t rank, world, tokens, width, topk, capacity, maxPaths, resources;
+    uint32_t dispatchType = Fp32, combineType = Fp32;
+};
 struct Header { uint32_t source, token, primary, reserved; };
 struct Route { int32_t rank, expert; float weight; };
 struct Mapping { uint32_t source, token, slot, primary; int32_t expert; float weight; };
@@ -49,13 +53,47 @@ struct Memory {
     HEP_GM const uint32_t* capacities;
     HEP_GM const uint32_t* groups;
 };
+HEP_FN uint32_t TypeBytes(uint32_t type) { return type == Fp32 ? 4 : type == Bf16 ? 2 : 1; }
+HEP_FN uint64_t Align64(uint64_t n) { return (n+63)/64*64; }
+HEP_FN uint64_t ScaleBytes(Config c) { return c.dispatchType == Fp8E4m3 ? (uint64_t(c.width)+63)/64*2 : 0; }
+HEP_FN uint64_t DispatchBytes(Config c) { return uint64_t(c.width)*TypeBytes(c.dispatchType); }
 HEP_FN uint64_t Stride(Config c) {
-    return (sizeof(Header) + c.topk * sizeof(Route) + c.width * sizeof(float) + 63) / 64 * 64;
+    return Align64(sizeof(Header)+uint64_t(c.topk)*sizeof(Route)+DispatchBytes(c)+ScaleBytes(c));
 }
+HEP_FN uint64_t CombineStride(Config c) { return Align64(sizeof(Header)+uint64_t(c.width)*TypeBytes(c.combineType)); }
+HEP_FN uint64_t AccumStride(Config c) { return Align64(sizeof(Header)+uint64_t(c.width)*sizeof(float)); }
+HEP_FN uint64_t WireStride(Config c, uint64_t stage) { return stage < CombinePrimary ? Stride(c) : CombineStride(c); }
 HEP_FN HEP_GM Header* Head(HEP_GM uint8_t* p) { return reinterpret_cast<HEP_GM Header*>(p); }
 HEP_FN HEP_GM Route* Routes(HEP_GM uint8_t* p) { return reinterpret_cast<HEP_GM Route*>(p + sizeof(Header)); }
-HEP_FN HEP_GM float* Values(HEP_GM uint8_t* p, Config c) {
-    return reinterpret_cast<HEP_GM float*>(p + sizeof(Header) + c.topk * sizeof(Route));
+HEP_FN HEP_GM uint8_t* DispatchData(HEP_GM uint8_t* p, Config c) { return p+sizeof(Header)+uint64_t(c.topk)*sizeof(Route); }
+HEP_FN HEP_GM float* AccumValues(HEP_GM uint8_t* p) { return reinterpret_cast<HEP_GM float*>(p+sizeof(Header)); }
+HEP_FN float FloatFromBits(uint32_t bits) {
+    float value; auto* dst=reinterpret_cast<uint8_t*>(&value); auto* src=reinterpret_cast<const uint8_t*>(&bits);
+    for(uint32_t i=0;i<4;++i) dst[i]=src[i];
+    return value;
+}
+HEP_FN uint32_t FloatBits(float value) {
+    uint32_t bits; auto* dst=reinterpret_cast<uint8_t*>(&bits); auto* src=reinterpret_cast<const uint8_t*>(&value);
+    for(uint32_t i=0;i<4;++i) dst[i]=src[i];
+    return bits;
+}
+HEP_FN uint16_t ToBf16(float value) {
+    uint32_t bits=FloatBits(value);
+    if((bits&0x7fffffffU)>0x7f800000U) return uint16_t((bits>>16)|0x40U);
+    return uint16_t((bits+0x7fffU+((bits>>16)&1U))>>16); // round to nearest, ties to even
+}
+HEP_FN float LoadNumber(HEP_GM const void* data, uint64_t i, uint32_t type) {
+    if(type==Fp32) return reinterpret_cast<HEP_GM const float*>(data)[i];
+    return FloatFromBits(uint32_t(reinterpret_cast<HEP_GM const uint16_t*>(data)[i])<<16);
+}
+HEP_FN void StoreNumber(HEP_GM void* data, uint64_t i, uint32_t type, float value) {
+    if(type==Fp32) reinterpret_cast<HEP_GM float*>(data)[i]=value;
+    else reinterpret_cast<HEP_GM uint16_t*>(data)[i]=ToBf16(value);
+}
+HEP_FN void CopyBytes(HEP_GM void* to, HEP_GM const void* from, uint64_t bytes) {
+    auto* dst=reinterpret_cast<HEP_GM uint8_t*>(to);
+    auto* src=reinterpret_cast<HEP_GM const uint8_t*>(from);
+    for(uint64_t i=0;i<bytes;++i) dst[i]=src[i];
 }
 HEP_FN void CopyRow(HEP_GM uint8_t* dst, HEP_GM const uint8_t* src, uint64_t size) {
     auto* a = reinterpret_cast<HEP_GM uint64_t*>(dst);
@@ -81,11 +119,12 @@ HEP_FN void EndPack(Config c, Memory m, HEP_GM const uint64_t* background) {
     m.counts[c.world + 1] = background ? background[0] : 0;
     m.counts[c.world + 2] = background ? background[1] : 0;
 }
-HEP_FN void PackDispatch(Config c, Memory m, HEP_GM const float* hidden,
-    HEP_GM const int32_t* ranks, HEP_GM const int32_t* experts, HEP_GM const float* weights) {
-    m.state->error = 0; m.state->experts = 0;
+HEP_FN void PackDispatch(Config c, Memory m, HEP_GM const void* hidden,
+    HEP_GM const int32_t* ranks, HEP_GM const int32_t* experts, HEP_GM const float* weights, HEP_GM const uint8_t* scales = nullptr) {
+    m.state->error = 0; m.state->experts = 0; m.state->phase = DispatchPrimary;
     BeginPack(c, m);
     const uint64_t stride = Stride(c);
+    if (ScaleBytes(c) && !scales) { m.state->error = BadRoute; return; }
     for (uint64_t i = 0; i < uint64_t(c.tokens) * c.topk; ++i) {
         if (ranks[i] < 0 || uint32_t(ranks[i]) >= c.world || experts[i] < 0 ||
             !(weights[i] <= 3.402823466e38F && weights[i] >= -3.402823466e38F)) {
@@ -108,11 +147,13 @@ HEP_FN void PackDispatch(Config c, Memory m, HEP_GM const float* hidden,
                 const uint64_t i = uint64_t(t) * c.topk + k;
                 Store(Routes(row)+k, Route{ranks[i], experts[i], weights[i]});
             }
-            for (uint32_t j = 0; j < c.width; ++j) Values(row, c)[j] = hidden[uint64_t(t) * c.width + j];
+            CopyBytes(DispatchData(row,c), reinterpret_cast<HEP_GM const uint8_t*>(hidden)+uint64_t(t)*DispatchBytes(c), DispatchBytes(c));
+            if(ScaleBytes(c)) CopyBytes(DispatchData(row,c)+DispatchBytes(c), scales+uint64_t(t)*ScaleBytes(c), ScaleBytes(c));
         }
     }
 }
 HEP_FN void PackExpand(Config c, Memory m) {
+    m.state->phase = DispatchExpand;
     BeginPack(c, m);
     if (m.state->error) return;
     const uint64_t stride = Stride(c);
@@ -129,9 +170,10 @@ HEP_FN void PackExpand(Config c, Memory m) {
         }
     }
 }
-HEP_FN void Expand(Config c, Memory m, HEP_GM float* output, HEP_GM int32_t* expertIds,
-    HEP_GM uint64_t* valid) {
+HEP_FN void Expand(Config c, Memory m, HEP_GM void* output, HEP_GM int32_t* expertIds,
+    HEP_GM uint64_t* valid, HEP_GM uint8_t* scales = nullptr) {
     m.state->experts = 0; *valid = 0;
+    if (ScaleBytes(c) && !scales) m.state->error = BadRoute;
     if (m.state->error) return;
     for (uint64_t i = 0; i < m.state->received; ++i) {
         auto* row = m.recv + i * Stride(c);
@@ -146,7 +188,8 @@ HEP_FN void Expand(Config c, Memory m, HEP_GM float* output, HEP_GM int32_t* exp
             const uint64_t out = m.state->experts++;
             Store(m.mapping+out, Mapping{h.source, h.token, k, h.primary, r.expert, r.weight});
             expertIds[out] = r.expert;
-            for (uint32_t j = 0; j < c.width; ++j) output[out * c.width + j] = Values(row, c)[j];
+            CopyBytes(reinterpret_cast<HEP_GM uint8_t*>(output)+out*DispatchBytes(c), DispatchData(row,c), DispatchBytes(c));
+            if(ScaleBytes(c)) CopyBytes(scales+out*ScaleBytes(c), DispatchData(row,c)+DispatchBytes(c), ScaleBytes(c));
         }
     }
     *valid = m.state->experts;
@@ -162,8 +205,8 @@ HEP_FN uint32_t Accumulator(Config c, Memory m, Header h, uint32_t& used) {
     if (!m.index[key]) {
         if (used >= c.capacity) { m.state->error = Capacity; return 0; }
         m.index[key] = ++used;
-        auto* row = m.accum + uint64_t(used - 1) * Stride(c);
-        for (uint64_t q = 0; q < Stride(c) / 8; ++q) reinterpret_cast<HEP_GM uint64_t*>(row)[q] = 0;
+        auto* row = m.accum + uint64_t(used - 1) * AccumStride(c);
+        for (uint64_t q = 0; q < AccumStride(c) / 8; ++q) reinterpret_cast<HEP_GM uint64_t*>(row)[q] = 0;
         Store(Head(row), h);
     }
     return m.index[key] - 1;
@@ -171,14 +214,18 @@ HEP_FN uint32_t Accumulator(Config c, Memory m, Header h, uint32_t& used) {
 HEP_FN void PackAccum(Config c, Memory m, uint32_t used, bool toSource) {
     for (uint32_t peer = 0; peer < c.world; ++peer) {
         for (uint32_t i = 0; i < used; ++i) {
-            auto* row = m.accum + uint64_t(i) * Stride(c);
+            auto* row = m.accum + uint64_t(i) * AccumStride(c);
             if ((toSource ? Head(row)->source : Head(row)->primary) != peer) continue;
             if (!Reserve(c, m, peer)) return;
-            CopyRow(m.send + m.state->packed++ * Stride(c), row, Stride(c));
+            auto* wire = m.send + m.state->packed++ * CombineStride(c);
+            for(uint64_t q=0;q<CombineStride(c)/8;++q) reinterpret_cast<HEP_GM uint64_t*>(wire)[q]=0;
+            Store(Head(wire), Read(Head(row)));
+            for(uint32_t j=0;j<c.width;++j) StoreNumber(wire+sizeof(Header),j,c.combineType,AccumValues(row)[j]);
         }
     }
 }
-HEP_FN void PackCombine(Config c, Memory m, HEP_GM const float* output, bool weighted) {
+HEP_FN void PackCombine(Config c, Memory m, HEP_GM const void* output, bool weighted) {
+    m.state->phase = CombinePrimary;
     BeginPack(c, m); ResetIndex(c, m);
     if (m.state->error) return;
     uint32_t used = 0;
@@ -187,36 +234,42 @@ HEP_FN void PackCombine(Config c, Memory m, HEP_GM const float* output, bool wei
         Header h{map.source, map.token, map.primary, 0};
         const uint32_t a = Accumulator(c, m, h, used);
         if (m.state->error) return;
-        auto* values = Values(m.accum + uint64_t(a) * Stride(c), c);
+        auto* values = AccumValues(m.accum + uint64_t(a) * AccumStride(c));
         const float weight = weighted ? 1.0F : map.weight;
-        for (uint32_t j = 0; j < c.width; ++j) values[j] += output[i * c.width + j] * weight;
+        for (uint32_t j = 0; j < c.width; ++j) values[j] += LoadNumber(output,i*c.width+j,c.combineType)*weight;
     }
     PackAccum(c, m, used, false);
 }
 HEP_FN void PackReturn(Config c, Memory m) {
+    m.state->phase = CombineReturn;
     BeginPack(c, m); ResetIndex(c, m);
     if (m.state->error) return;
     uint32_t used = 0;
     for (uint64_t i = 0; i < m.state->received; ++i) {
-        auto* row = m.recv + i * Stride(c);
+        auto* row = m.recv + i * CombineStride(c);
         const Header h = Read(Head(row));
         if (h.primary != c.rank) { m.state->error = BadRecord; return; }
         uint32_t a = Accumulator(c, m, h, used);
         if (m.state->error) return;
-        auto* values = Values(m.accum + uint64_t(a) * Stride(c), c);
-        for (uint32_t j = 0; j < c.width; ++j) values[j] += Values(row, c)[j];
+        auto* values = AccumValues(m.accum + uint64_t(a) * AccumStride(c));
+        for (uint32_t j = 0; j < c.width; ++j) values[j] += LoadNumber(row+sizeof(Header),j,c.combineType);
     }
     PackAccum(c, m, used, true);
 }
-HEP_FN void Finish(Config c, Memory m, HEP_GM float* output) {
-    for (uint64_t i = 0; i < uint64_t(c.tokens) * c.width; ++i) output[i] = 0;
+HEP_FN void Finish(Config c, Memory m, HEP_GM void* output) {
+    for (uint64_t i = 0; i < uint64_t(c.tokens) * c.width; ++i) StoreNumber(output,i,c.combineType,0);
     if (m.state->error) return;
+    // Every successful dispatch packs >=T records, hence capacity>=T. Guard before scratch reuse.
+    if(c.capacity<c.tokens) { m.state->error=Capacity; return; }
+    auto* sums=reinterpret_cast<HEP_GM float*>(m.accum);
+    for(uint64_t i=0;i<uint64_t(c.tokens)*c.width;++i) sums[i]=0;
     for (uint64_t i = 0; i < m.state->received; ++i) {
-        auto* row = m.recv + i * Stride(c);
+        auto* row = m.recv + i * CombineStride(c);
         const Header h = Read(Head(row));
         if (h.source != c.rank || h.token >= c.tokens) { m.state->error = BadRecord; return; }
-        for (uint32_t j = 0; j < c.width; ++j) output[uint64_t(h.token) * c.width + j] += Values(row, c)[j];
+        for (uint32_t j = 0; j < c.width; ++j) sums[uint64_t(h.token)*c.width+j] += LoadNumber(row+sizeof(Header),j,c.combineType);
     }
+    for(uint64_t i=0;i<uint64_t(c.tokens)*c.width;++i) StoreNumber(output,i,c.combineType,sums[i]);
 }
 HEP_FN uint64_t Time(uint64_t bytes, uint32_t capacity) {
     if (!capacity) return bytes ? ~uint64_t{0} : 0;
@@ -253,7 +306,7 @@ HEP_FN void Plan(Config c, Memory m) {
     for (uint32_t s = 0; s < c.world; ++s) {
         for (uint32_t d = 0; d < c.world; ++d) {
             const uint64_t f = uint64_t(s) * c.world + d;
-            const uint64_t bytes = m.state->error ? 0 : m.matrix[uint64_t(s) * pitch + d] * Stride(c);
+            const uint64_t bytes = m.state->error ? 0 : m.matrix[uint64_t(s) * pitch + d] * WireStride(c,m.state->phase);
             Store(m.choices+f, Choice{bytes, 0, 0});
             if (s == d) continue;
             const Path base = Read(m.paths+f*c.maxPaths);
@@ -301,8 +354,8 @@ HEP_FN void Plan(Config c, Memory m) {
     if (!m.state->error) {
         const uint64_t own = m.matrix[uint64_t(c.rank) * pitch + c.rank];
         for (uint64_t i = 0; i < own; ++i)
-            CopyRow(m.recv + (m.offsets[c.world + c.rank] + i) * Stride(c),
-                    m.send + (m.offsets[c.rank] + i) * Stride(c), Stride(c));
+            CopyRow(m.recv + (m.offsets[c.world + c.rank] + i) * WireStride(c,m.state->phase),
+                    m.send + (m.offsets[c.rank] + i) * WireStride(c,m.state->phase), WireStride(c,m.state->phase));
     }
 }
 } // namespace hep

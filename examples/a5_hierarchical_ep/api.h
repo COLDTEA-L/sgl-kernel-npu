@@ -12,6 +12,18 @@ int hep_create(uint32_t rank, uint32_t world, uint32_t tokens, uint32_t width,
     uint32_t topk, uint32_t capacity, const uint32_t* groups, const uint32_t* nodes,
     const uint32_t* dies, uint32_t max_paths, uint32_t enable_l1,
     const char* manifest, const void* data_root, const void* metadata_root, void** handle);
+// Dtypes: 0=FP32, 1=BF16, 2=FP8 E4M3FN+MX E8M0 (dispatch only).
+// MX scales are raw bytes [T, ceil(H/64), 2], returned in expert-row order.
+int hep_create_v2(uint32_t rank, uint32_t world, uint32_t tokens, uint32_t width,
+    uint32_t topk, uint32_t capacity, const uint32_t* groups, const uint32_t* nodes,
+    const uint32_t* dies, uint32_t max_paths, uint32_t enable_l1,
+    const char* manifest, const void* data_root, const void* metadata_root,
+    uint32_t dispatch_dtype, uint32_t combine_dtype, void** handle);
+int hep_dispatch_v2(void* handle, void* stream, const void* hidden, const void* ranks,
+    const void* experts, const void* weights, const void* l1_background,
+    void* expert_input, void* expert_ids, void* expert_count,
+    const void* mx_scales, void* expert_mx_scales);
+int hep_record_bytes(void* handle, uint64_t* dispatch_combine_accumulator);
 int hep_dispatch(void* handle, void* stream, const void* hidden, const void* ranks,
     const void* experts, const void* weights, const void* l1_background,
     void* expert_input, void* expert_ids, void* expert_count);

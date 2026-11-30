@@ -6,6 +6,12 @@ mkdir -p "${output_dir}"
 g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_core.cc" -o "${output_dir}/test_core"
 "${output_dir}/test_core"
 python3 "${source_dir}/test_tools.py"
+if python3 -c 'import torch' >/dev/null 2>&1; then
+  g++ -std=c++17 -O2 -fPIC -shared "${source_dir}/test_codec.cc" -o "${output_dir}/libtest_codec.so"
+  python3 "${source_dir}/test_codec.py" "${output_dir}/libtest_codec.so"
+else
+  echo "TORCH_BF16_ORACLE SKIPPED (CPU PyTorch unavailable; C++ codec tests still run)"
+fi
 if [[ ${1:-} == --cpu-only ]]; then exit 0; fi
 cann_root=$(readlink -f "${ASCEND_HOME_PATH:-/usr/local/Ascend/cann}")
 compiler="${cann_root}/bin/bisheng"
@@ -28,7 +34,8 @@ g++ -std=c++17 -O2 -fPIC -shared -Wall -Wextra -Werror \
 python3 - "${output_dir}/libhierarchical_ep.so" <<'PY'
 import ctypes, sys
 library = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
-for name in ('hep_create', 'hep_dispatch', 'hep_combine', 'hep_synchronize', 'hep_close'):
+for name in ('hep_create', 'hep_dispatch', 'hep_create_v2', 'hep_dispatch_v2',
+             'hep_record_bytes', 'hep_combine', 'hep_synchronize', 'hep_close'):
     getattr(library, name)
 print('ABI_CHECK PASS (no NPU execution)')
 PY

@@ -16,13 +16,15 @@
 | `test_distributed.py` / `run_ep8.sh` | 多卡正确性、复用、热点、零接收、错误传播测试 |
 | `prepare_manifest.py` / `merge_manifests.py` | 发现并验证本机 helper 候选、合并多节点目录 |
 
-输入：每 rank 的 `hidden[T,H]` FP32，以及 `expert_ranks[T,K]` int32、`expert_ids[T,K]` int32、`weights[T,K]` FP32。router 的 top-k 结果由模型提供；算子根据这些 device Tensor 计算实际通信计划。专家 ID 是目标 rank 内的非负编号。
+输入：每 rank 的 `hidden[T,H]`（Dispatch 支持 FP32/BF16/MXFP8 E4M3FN，Combine 独立支持 FP32/BF16），以及 `expert_ranks[T,K]` int32、`expert_ids[T,K]` int32、`weights[T,K]` FP32。router 的 top-k 结果由模型提供；算子根据这些 device Tensor 计算实际通信计划。专家 ID 是目标 rank 内的非负编号。
+
+混合 dtype 的源码依据、scale 布局、调用示例和 EP8/EP32 测试见 [DTYPES.md](DTYPES.md)。MXFP8 输入可以在 Python 入口用官方 device 算子量化，或直接传入已量化 payload 与 E8M0 scale；`dispatch_with_scales()` 额外返回专家行对应的 scale。
 
 Dispatch 返回固定容量 `expert_input[capacity,H]`、`expert_ids[capacity]` 和 device `valid_count[1]`。前 `valid_count` 行有效，顺序由算子定义，未按 expert 排序；模型接入时需要专家计算层支持这种行布局，或自行分组并恢复顺序。Combine 消费相同顺序的专家输出，对保存的原 token 映射加权归并，返回 `[T,H]`。
 
 当前约束：
 
-- FP32、连续 Tensor、所有 rank 的 T/H/K/capacity 相同、T/H/K 为正数；支持 rank 收发数为零，不支持整批 `T=0` 或 `-1` 表示无效专家。重复 rank / 重复 expert 保留各 top-k 槽位语义。
+- 连续 Tensor、所有 rank 的 T/H/K/capacity 相同、T/H/K 为正数；支持 rank 收发数为零，不支持整批 `T=0` 或 `-1` 表示无效专家。重复 rank / 重复 expert 保留各 top-k 槽位语义。
 - 同一 handle 绑定一条 caller stream；必须 Dispatch→专家计算→Combine，再复用。没有跨 batch 并发、自动求导或 graph capture 支持承诺。
 - 默认 capacity=`world*T*K` 是保守正确性容量；大形状会非常占 HBM。C API 可设置较小的共同容量，溢出报错，不静默丢 token。
 - AIV 路由与归并目前使用标量循环；通信按 round-robin 配对依次完成；每阶段收集全局计数矩阵，各 rank 的 AIV 确定性地重复计算同一计划。这是正确性基线，尚不是吞吐优化版，也没有接入现有 DeepEP wheel / SGLang 调用路径。
@@ -128,7 +130,7 @@ bash run_ep8.sh
 
 1. Dispatch 的实际有效 expert 行，与独立遍历所有源路由得到的 `(expert_id, hidden)` 多重集完全一致。
 2. 专家计算用可核对公式 `y=x*(expert_id+1)+destination_rank*0.25`。
-3. Combine 与源 rank 直接枚举 top-k 的独立加权结果对比，FP32 容差 `rtol=atol=2e-5`。
+3. Combine 与独立加权/分层归并参考对比，FP32 容差 `rtol=atol=2e-5`。混合 dtype 测试同时检查 BF16 部分和舍入，见 DTYPES.md。
 4. 每个 rank 的设备错误状态为 0，所有进程通过 barrier。
 
 脚本还注入非法目标 rank 和容量不足，要求**所有 rank**收到明确错误，输出 `HEP_EXPECTED_ERROR_PASS`，不能挂住或静默截断。
@@ -190,7 +192,7 @@ timeout --kill-after=15s 1200s torchrun \
 
 **不要在单机上启动 32 个进程来冒充 EP32。不要把 EP8 的 `ranks-per-node` 改成 4 来伪造物理跨机路径。** EP8 逻辑分组只修改 `group-size`。
 
-先跑跨节点基础链路，不启用 alternate，要求所有 32 rank 数值正确和 `HEP_DISTRIBUTED_PASS world=32`。这一步会真实走 layer 1。若 rank graph 仅暴露 RDMA、没有符合配置的 UB_CTP layer-1 路径，当前后端会拒绝；不能把一般 RDMA 集群当成已支持的 A5 UB 拓扑。
+目标 MXFP8 Dispatch / BF16 Combine 配置请追加 `--dispatch-dtype mxfp8 --combine-dtype bf16`。先跑跨节点基础链路，不启用 alternate，要求所有 32 rank 数值正确和 `HEP_DISTRIBUTED_PASS world=32`。这一步会真实走 layer 1。若 rank graph 仅暴露 RDMA、没有符合配置的 UB_CTP layer-1 路径，当前后端会拒绝；不能把一般 RDMA 集群当成已支持的 A5 UB 拓扑。
 
 再分别在四台机器生成各自八卡的 manifest，汇总文件后执行：
 
@@ -211,12 +213,13 @@ python3 merge_manifests.py node0.tsv node1.tsv node2.tsv node3.tsv --output ep32
 | 层级 | 必须完成的验证 | 当前状态 |
 |---|---|---|
 | 离线算法 | EP2/3/8/17/32/64/128；不同分组；独立数值 oracle；重复 expert；权重；溢出；L1 TX/RX；动态 helper | 通过 |
+| 混合 dtype | EP8/EP32 六种组合、FP8/scale 字节保持、阶段复用、BF16 舍入 | 离线通过，NPU 待验证 |
 | 编译 | AIV 真编译、CCU host 编译、链接、ABI 加载 | CANN 9.2 容器通过 |
 | 双卡 | 远端地址/token 握手，XN/CKE epoch 与零字节 round | 待有卡验证 |
 | EP8 | 单组、2×4、4×2、singleton、热点、零接收、长循环、错误传播 | 待有卡验证 |
 | EP8 alternate | helper 数据正确性、实际端口流量、无应用层中转 HBM；L1 和预算注入 | 待有卡验证 |
 | 真 EP32 | 多节点发现、跨机地址/token、两级收发归并、拥塞、资源上限 | 待跨机验证 |
-| 性能/集成 | BF16/FP8、向量化 pack/归并、并行 CCU 调度、分片流水、模型集成、带宽/延迟 | 后续优化，当前不宣称完成 |
+| 性能/集成 | 量化与 pack 融合、向量化 pack/归并、并行 CCU 调度、分片流水、模型集成、带宽/延迟 | 后续优化，当前不宣称完成 |
 
 逐步扩大 `--tokens`、`--width`、`--topk` 和 `--iterations`，例如 100 轮，检查持续复用是否发生旧 epoch、通知复用、偏移越界或死锁；先用小 shape 完成正确性，避免默认最坏容量吃满 HBM。EP64/128 的离线通过不能代替相应规模的 CCU 资源验证。
 

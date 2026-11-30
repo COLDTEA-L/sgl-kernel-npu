@@ -31,19 +31,19 @@ __global__ __aicore__ void InitKernel(hep::Device d) {
 }
 extern "C" void hep_init_launch(void* stream, hep::Device d) { InitKernel<<<1, nullptr, stream>>>(d); }
 __global__ __aicore__ void PackKernel(hep::Device d, uint32_t stage,
-    uint64_t input, uint64_t ranks, uint64_t experts, uint64_t weights, uint64_t background, uint32_t weighted) {
+    uint64_t input, uint64_t ranks, uint64_t experts, uint64_t weights, uint64_t background, uint32_t weighted, uint64_t scales) {
     if (get_block_idx()) return;
     auto m = GetMemory(d);
     Flush(d.arena);
     if (m.state->error == hep::DeviceTimeout) { hep::EndPack(d.config,m,nullptr); Flush(d.arena); return; }
     if (stage == hep::DispatchPrimary) {
         hep::Store(m.state, hep::State{});
-        hep::PackDispatch(d.config, m, reinterpret_cast<__gm__ float*>(input),
+        hep::PackDispatch(d.config, m, reinterpret_cast<__gm__ uint8_t*>(input),
             reinterpret_cast<__gm__ int32_t*>(ranks), reinterpret_cast<__gm__ int32_t*>(experts),
-            reinterpret_cast<__gm__ float*>(weights));
+            reinterpret_cast<__gm__ float*>(weights), reinterpret_cast<__gm__ uint8_t*>(scales));
     } else if (stage == hep::DispatchExpand) hep::PackExpand(d.config, m);
     else if (stage == hep::CombinePrimary)
-        hep::PackCombine(d.config, m, reinterpret_cast<__gm__ float*>(input), weighted != 0);
+        hep::PackCombine(d.config, m, reinterpret_cast<__gm__ uint8_t*>(input), weighted != 0);
     else hep::PackReturn(d.config, m);
     m.state->phase = stage;
     hep::EndPack(d.config, m, reinterpret_cast<__gm__ const uint64_t*>(background));
@@ -56,12 +56,12 @@ __global__ __aicore__ void PlanKernel(hep::Device d) {
     Flush(d.arena);
 }
 __global__ __aicore__ void FinishKernel(hep::Device d, uint32_t combine,
-    uint64_t output, uint64_t ids, uint64_t count) {
+    uint64_t output, uint64_t ids, uint64_t count, uint64_t scales) {
     if (get_block_idx()) return;
     Flush(d.arena);
-    if (combine) hep::Finish(d.config, GetMemory(d), reinterpret_cast<__gm__ float*>(output));
-    else hep::Expand(d.config, GetMemory(d), reinterpret_cast<__gm__ float*>(output),
-        reinterpret_cast<__gm__ int32_t*>(ids), reinterpret_cast<__gm__ uint64_t*>(count));
+    if (combine) hep::Finish(d.config, GetMemory(d), reinterpret_cast<__gm__ uint8_t*>(output));
+    else hep::Expand(d.config, GetMemory(d), reinterpret_cast<__gm__ uint8_t*>(output),
+        reinterpret_cast<__gm__ int32_t*>(ids), reinterpret_cast<__gm__ uint64_t*>(count), reinterpret_cast<__gm__ uint8_t*>(scales));
     Flush(output);
 }
 __global__ __aicore__ void SubmitKernel(hep::Device d, uint32_t peer, uint64_t epoch) {
@@ -72,8 +72,8 @@ __global__ __aicore__ void SubmitKernel(hep::Device d, uint32_t peer, uint64_t e
     auto choice = hep::Read(m.choices + uint64_t(c.rank) * c.world + peer);
     // On local device failure, still release the peer protocol with zero bytes.
     if (m.state->error) choice = hep::Choice{};
-    Publish(d.xn[hep::SourceAddress], d.arena + d.layout.send + m.offsets[peer] * hep::Stride(c));
-    Publish(d.xn[hep::ReceiveAddress], d.arena + d.layout.recv + m.offsets[c.world + peer] * hep::Stride(c));
+    Publish(d.xn[hep::SourceAddress], d.arena + d.layout.send + m.offsets[peer] * hep::WireStride(c,m.state->phase));
+    Publish(d.xn[hep::ReceiveAddress], d.arena + d.layout.recv + m.offsets[c.world + peer] * hep::WireStride(c,m.state->phase));
     Publish(d.xn[hep::DirectBytes], choice.directBytes);
     Publish(d.xn[hep::RelayBytes], choice.relayBytes);
     Publish(d.xn[hep::PathIndex], choice.path);
@@ -94,13 +94,13 @@ __global__ __aicore__ void WaitKernel(hep::Device d, uint64_t epoch, uint64_t ma
     Flush(d.arena);
 }
 extern "C" void hep_pack_launch(void* stream, hep::Device d, uint32_t stage, uint64_t input,
-    uint64_t ranks, uint64_t experts, uint64_t weights, uint64_t background, uint32_t weighted) {
-    PackKernel<<<1, nullptr, stream>>>(d, stage, input, ranks, experts, weights, background, weighted);
+    uint64_t ranks, uint64_t experts, uint64_t weights, uint64_t background, uint32_t weighted, uint64_t scales) {
+    PackKernel<<<1, nullptr, stream>>>(d, stage, input, ranks, experts, weights, background, weighted, scales);
 }
 extern "C" void hep_plan_launch(void* stream, hep::Device d) { PlanKernel<<<1, nullptr, stream>>>(d); }
 extern "C" void hep_finish_launch(void* stream, hep::Device d, uint32_t combine,
-    uint64_t output, uint64_t ids, uint64_t count) {
-    FinishKernel<<<1, nullptr, stream>>>(d, combine, output, ids, count);
+    uint64_t output, uint64_t ids, uint64_t count, uint64_t scales) {
+    FinishKernel<<<1, nullptr, stream>>>(d, combine, output, ids, count, scales);
 }
 extern "C" void hep_submit_launch(void* stream, hep::Device d, uint32_t peer, uint64_t epoch) {
     SubmitKernel<<<1, nullptr, stream>>>(d, peer, epoch);
