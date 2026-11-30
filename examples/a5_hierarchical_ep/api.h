@@ -1,0 +1,26 @@
+#pragma once
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+uint32_t hep_root_bytes(void);
+int hep_get_root(void* root);
+const char* hep_last_error(void);
+// groups/nodes/dies have world entries. A null manifest enables graph paths only.
+// capacity is the maximum packed or expert row count on EACH rank.
+int hep_create(uint32_t rank, uint32_t world, uint32_t tokens, uint32_t width,
+    uint32_t topk, uint32_t capacity, const uint32_t* groups, const uint32_t* nodes,
+    const uint32_t* dies, uint32_t max_paths, uint32_t enable_l1,
+    const char* manifest, const void* data_root, const void* metadata_root, void** handle);
+int hep_dispatch(void* handle, void* stream, const void* hidden, const void* ranks,
+    const void* experts, const void* weights, const void* l1_background,
+    void* expert_input, void* expert_ids, void* expert_count);
+int hep_combine(void* handle, void* stream, const void* expert_output,
+    const void* l1_background, uint32_t already_weighted, void* output);
+int hep_synchronize(void* handle, uint64_t* status_eight_words);
+// Diagnostic only, after completion: world rows of peer/direct/alternate/path/kind/helper.
+int hep_debug_plan(void* handle, uint64_t* six_words_per_peer);
+int hep_close(void* handle);
+#ifdef __cplusplus
+}
+#endif

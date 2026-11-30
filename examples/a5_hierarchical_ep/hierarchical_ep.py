@@ -1,0 +1,132 @@
+"""Correctness-first PyTorch adapter. The C API itself enqueues asynchronously.
+
+This adapter synchronizes producers before entering the external C API because
+torch_npu can have a host task queue. Do not use its timings as kernel latency.
+All ranks must call create/dispatch/combine in the same order on one stream.
+"""
+import ctypes as C
+from pathlib import Path
+
+import torch
+import torch.distributed as dist
+import torch_npu  # noqa: F401
+
+
+class HierarchicalEP:
+    def __init__(self, tokens, width, topk, groups, nodes, dies=None, capacity=None,
+                 max_paths=8, enable_l1=False, manifest=None, library=None):
+        if not dist.is_initialized() or dist.get_backend() != "gloo":
+            raise ValueError("initialize the Gloo control process group first")
+        self.rank, self.world = dist.get_rank(), dist.get_world_size()
+        self.device = torch.device("npu", torch.npu.current_device())
+        self.tokens, self.width, self.topk = tokens, width, topk
+        self.capacity = capacity or self.world * tokens * topk
+        self.stream = torch.npu.current_stream()
+        self.pending = []
+        self.active = False
+        self.handle = C.c_void_p()
+        self.lib = C.CDLL(str(library or Path(__file__).parent / "build/libhierarchical_ep.so"),
+                          mode=C.RTLD_GLOBAL)
+        u, p = C.c_uint32, C.c_void_p
+        self.lib.hep_last_error.restype = C.c_char_p
+        self.lib.hep_root_bytes.restype = u
+        self.lib.hep_get_root.argtypes = [p]
+        self.lib.hep_create.argtypes = [u]*6 + [p]*3 + [u]*2 + [C.c_char_p, p, p, p]
+        self.lib.hep_dispatch.argtypes = [p]*10
+        self.lib.hep_combine.argtypes = [p]*4 + [u, p]
+        self.lib.hep_synchronize.argtypes = [p, p]
+        self.lib.hep_debug_plan.argtypes = [p, p]
+        self.lib.hep_close.argtypes = [p]
+        dies = dies or [0]*self.world
+        if any(len(v) != self.world for v in (groups, nodes, dies)):
+            raise ValueError("topology arrays must have WORLD_SIZE entries")
+        arrays = [(u*self.world)(*v) for v in (groups, nodes, dies)]
+        roots = []
+        for _ in range(2):
+            root = C.create_string_buffer(self.lib.hep_root_bytes())
+            if self.rank == 0:
+                self._check(self.lib.hep_get_root(root))
+            payload = [root.raw if self.rank == 0 else None]
+            dist.broadcast_object_list(payload, src=0)
+            C.memmove(root, payload[0], len(payload[0]))
+            roots.append(root)
+        self._check(self.lib.hep_create(self.rank, self.world, tokens, width, topk,
+                    self.capacity, *arrays, max_paths, int(enable_l1),
+                    str(manifest).encode() if manifest else None, *roots, C.byref(self.handle)))
+
+    def _check(self, code):
+        if code:
+            raise RuntimeError(self.lib.hep_last_error().decode())
+
+    def _tensor(self, tensor, shape, dtype):
+        if tensor.device != self.device or tensor.dtype != dtype or tuple(tensor.shape) != tuple(shape):
+            raise ValueError(f"expected {self.device} {dtype} shape={shape}")
+        if not tensor.is_contiguous():
+            raise ValueError("contiguous tensors required")
+        self.pending.append(tensor)
+        return tensor.data_ptr()
+
+    def _background(self, value):
+        return 0 if value is None else self._tensor(value, (2,), torch.int64)
+
+    def _stream(self):
+        if not self.handle:
+            raise RuntimeError("closed handle")
+        if torch.npu.current_device() != self.device.index:
+            raise RuntimeError("wrong current NPU device")
+        if torch.npu.current_stream().npu_stream != self.stream.npu_stream:
+            raise RuntimeError("use the original stream")
+        self.stream.synchronize()
+        return self.stream.npu_stream
+
+    def dispatch(self, hidden, ranks, experts, weights, l1_background=None):
+        if self.active:
+            raise RuntimeError("combine must consume the preceding dispatch")
+        args = [self._tensor(hidden, (self.tokens, self.width), torch.float32),
+                self._tensor(ranks, (self.tokens, self.topk), torch.int32),
+                self._tensor(experts, (self.tokens, self.topk), torch.int32),
+                self._tensor(weights, (self.tokens, self.topk), torch.float32),
+                self._background(l1_background)]
+        output = torch.zeros((self.capacity, self.width), device=self.device)
+        ids = torch.zeros(self.capacity, dtype=torch.int32, device=self.device)
+        count = torch.zeros(1, dtype=torch.int64, device=self.device)
+        self.pending.extend((output, ids, count))
+        self._check(self.lib.hep_dispatch(self.handle, self._stream(), *args,
+                                         output.data_ptr(), ids.data_ptr(), count.data_ptr()))
+        self.active = True
+        return output, ids, count
+
+    def combine(self, expert_output, l1_background=None, already_weighted=False):
+        if not self.active:
+            raise RuntimeError("dispatch required")
+        ptr = self._tensor(expert_output, (self.capacity, self.width), torch.float32)
+        background = self._background(l1_background)
+        output = torch.zeros((self.tokens, self.width), device=self.device)
+        self.pending.append(output)
+        self._check(self.lib.hep_combine(self.handle, self._stream(), ptr, background,
+                                        int(already_weighted), output.data_ptr()))
+        self.active = False
+        return output
+
+    def synchronize(self):
+        status = (C.c_uint64*8)()
+        code = self.lib.hep_synchronize(self.handle, status)
+        if code:
+            raise RuntimeError(f"{self.lib.hep_last_error().decode()}; status={list(status)}")
+        self.pending.clear()
+        return dict(zip(("error", "received", "experts", "packed", "phase",
+                         "relay_bytes", "relay_flows", "sequence"), status))
+
+    def close(self):
+        if self.handle:
+            self._stream()
+            self._check(self.lib.hep_close(self.handle))
+            self.handle = C.c_void_p()
+            self.pending.clear()
+
+    def debug_plan(self):
+        rows = (C.c_uint64*(self.world*6))()
+        self._check(self.lib.hep_debug_plan(self.handle, rows))
+        names = ("peer", "direct_bytes", "alternate_bytes", "path", "kind", "helper")
+        return [dict(zip(names, rows[6*p:6*p+6])) for p in range(self.world)
+                if rows[6*p+1] or rows[6*p+2]]

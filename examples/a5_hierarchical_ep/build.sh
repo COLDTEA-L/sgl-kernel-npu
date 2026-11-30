@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+output_dir=${BUILD_DIR:-"${source_dir}/build"}
+mkdir -p "${output_dir}"
+g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_core.cc" -o "${output_dir}/test_core"
+"${output_dir}/test_core"
+python3 "${source_dir}/test_tools.py"
+if [[ ${1:-} == --cpu-only ]]; then exit 0; fi
+cann_root=$(readlink -f "${ASCEND_HOME_PATH:-/usr/local/Ascend/cann}")
+compiler="${cann_root}/bin/bisheng"
+export LD_LIBRARY_PATH="${cann_root}/lib64:${LD_LIBRARY_PATH:-}"
+"${compiler}" --version
+"${compiler}" -xcce --cce-aicore-arch=dav-c310-vec -std=c++17 -O2 -fPIC \
+  -DREGISTER_BASE -DNPU_ARCH=3510 -I"${source_dir}" -I"${cann_root}/include" \
+  -I"${cann_root}/pkg_inc" -I"${cann_root}/pkg_inc/runtime" -I"${cann_root}/pkg_inc/runtime/runtime" \
+  -mllvm -cce-aicore-dcci-insert-for-scalar=false \
+  -c "${source_dir}/device.cpp" -o "${output_dir}/device.o"
+"${compiler}" -shared --cce-fatobj-link "${output_dir}/device.o" \
+  -L"${cann_root}/lib64" -lruntime -lascendcl -o "${output_dir}/libhep_device.so"
+g++ -std=c++17 -O2 -fPIC -shared -Wall -Wextra -Werror \
+  -I"${source_dir}" -isystem "${cann_root}/include" \
+  -isystem "${cann_root}/include/hccl" -isystem "${cann_root}/include/hcomm" \
+  -isystem "${cann_root}/include/hcomm/ccu" -isystem "${cann_root}/pkg_inc/hcomm/ccu" \
+  "${source_dir}/runtime.cc" -L"${output_dir}" -lhep_device \
+  -L"${cann_root}/lib64" -lhcomm -lhccl -lascendcl -lruntime -lc_sec -pthread \
+  -Wl,-rpath,'$ORIGIN' -Wl,-rpath,"${cann_root}/lib64" -o "${output_dir}/libhierarchical_ep.so"
+python3 - "${output_dir}/libhierarchical_ep.so" <<'PY'
+import ctypes, sys
+library = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
+for name in ('hep_create', 'hep_dispatch', 'hep_combine', 'hep_synchronize', 'hep_close'):
+    getattr(library, name)
+print('ABI_CHECK PASS (no NPU execution)')
+PY
+echo "BUILD PASS ${output_dir}"

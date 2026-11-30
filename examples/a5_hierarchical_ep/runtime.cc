@@ -1,0 +1,532 @@
+#include "api.h"
+#include "device.h"
+#include "schedule.h"
+#include <acl/acl.h>
+#include <hccl/hccl.h>
+#include <hccl/hccl_comm.h>
+#include <hccl/hccl_ccu_res.h>
+#include <hccl/hccl_rank_graph.h>
+#include <hccl/hccl_channel.h>
+#include <hccl/hccl_res.h>
+#include <hcomm/ccu/ccu_launch.h>
+#include <hcomm/ccu/ccu_res.h>
+#include <hcomm/ccu/ccu_primitives.hpp>
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include <arpa/inet.h>
+
+namespace ccu = AscendC::ccu;
+namespace {
+thread_local std::string lastError;
+void Check(long code, const char* where) {
+    if (code) throw std::runtime_error(std::string(where) + " rc=" + std::to_string(code));
+}
+void Require(bool yes, const char* why) { if (!yes) throw std::runtime_error(why); }
+#define CHECK(x) Check(static_cast<long>(x), #x)
+#define EMIT(x) do { auto result = (x); if (result != CcuResult::CCU_SUCCESS) return result; } while (0)
+#define API_BEGIN try {
+#define API_END } catch (const std::exception& e) { lastError=e.what(); return -1; } return 0;
+
+struct Peer {
+    std::vector<ChannelHandle> channels;
+    CcuKernelHandle kernel = 0;
+};
+struct KernelConfig {
+    CcuVariableHandle variables;
+    CcuEventHandle gate;
+    uint64_t token;
+    const Peer* peer;
+};
+CcuResult Transfer(CcuKernelArg opaque) {
+    const auto& k = *static_cast<const KernelConfig*>(opaque);
+    ccu::Event gate(k.gate);
+    ccu::Variable source(k.variables, hep::SourceAddress), receive(k.variables, hep::ReceiveAddress);
+    ccu::Variable direct(k.variables, hep::DirectBytes), relay(k.variables, hep::RelayBytes);
+    ccu::Variable path(k.variables, hep::PathIndex), epoch(k.variables, hep::Epoch), done(k.variables, hep::Done);
+    ccu::Variable token;
+    token = k.token;
+    const auto control = k.peer->channels.at(0);
+    auto remoteAddress = ccu::GetResByChannel<ccu::Variable>(control, 0);
+    auto remoteToken = ccu::GetResByChannel<ccu::Variable>(control, 1);
+    EMIT(ccu::EventWait(gate));
+    EMIT(ccu::WriteVariableWithNotify(control, receive, 0, 0));
+    EMIT(ccu::WriteVariableWithNotify(control, token, 1, 1));
+    EMIT(ccu::NotifyWait(control, 0));
+    EMIT(ccu::NotifyWait(control, 1));
+    ccu::LocalAddr src, altSrc;
+    ccu::RemoteAddr dst, altDst;
+    src.addr = source; src.token = token;
+    dst.addr = remoteAddress; dst.token = remoteToken;
+    altSrc.addr = source; altSrc.addr += direct; altSrc.token = token;
+    altDst.addr = remoteAddress; altDst.addr += direct; altDst.token = remoteToken;
+    ccu::Event directDone, relayDone;
+    CCU_IF(direct != 0) { EMIT(ccu::Write(control, dst, src, direct, directDone)); }
+    for (uint64_t p = 1; p < k.peer->channels.size(); ++p) {
+        CCU_IF(path == p) {
+            CCU_IF(relay != 0) {
+                EMIT(ccu::Write(k.peer->channels[p], altDst, altSrc, relay, relayDone));
+            }
+        }
+    }
+    CCU_IF(direct != 0) { EMIT(ccu::EventWait(directDone)); }
+    CCU_IF(relay != 0) { EMIT(ccu::EventWait(relayDone)); }
+    // Same reciprocal handshake as the existing EID AllToAllV backend.
+    EMIT(ccu::NotifyRecord(control, 2));
+    EMIT(ccu::NotifyWait(control, 2));
+    done = epoch;
+    return CcuResult::CCU_SUCCESS;
+}
+
+struct Spec {
+    uint32_t a, b, srcPhy, dstPhy, srcDie, dstDie, relayPhy;
+    std::string kind, srcEid, dstEid;
+};
+std::vector<Spec> ReadManifest(const char* filename) {
+    std::vector<Spec> result;
+    if (!filename || !*filename) return result;
+    std::ifstream file(filename);
+    Require(bool(file), "cannot open peer manifest");
+    auto fields = [](const std::string& line) {
+        std::vector<std::string> values;
+        std::stringstream stream(line); std::string value;
+        while (std::getline(stream, value, '\t')) values.push_back(value);
+        return values;
+    };
+    std::string line;
+    Require(bool(std::getline(file, line)), "empty manifest");
+    const auto names = fields(line);
+    std::map<std::string, size_t> columns;
+    for (size_t i = 0; i < names.size(); ++i) Require(columns.emplace(names[i], i).second, "duplicate manifest column");
+    while (std::getline(file, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        const auto row = fields(line);
+        Require(row.size() == names.size(), "malformed manifest row");
+        auto get = [&](const char* name) -> std::string { return row.at(columns.at(name)); };
+        auto number = [&](const char* name) -> uint32_t {
+            const std::string value = get(name); size_t consumed = 0;
+            Require(!value.empty() && value[0] != '-', "invalid manifest integer");
+            const auto parsed = std::stoull(value, &consumed);
+            Require(consumed == value.size() && parsed <= UINT32_MAX, "invalid manifest integer");
+            return static_cast<uint32_t>(parsed);
+        };
+        Spec spec{};
+        spec.a=number("src_rank"); spec.b=number("dst_rank");
+        spec.srcPhy=number("src_phy"); spec.dstPhy=number("dst_phy");
+        spec.srcDie=number("src_die"); spec.dstDie=number("dst_die");
+        spec.kind=get("kind"); spec.srcEid=get("src_eid"); spec.dstEid=get("dst_eid");
+        spec.relayPhy=spec.kind == "relay" ? number("relay_phy") : UINT32_MAX;
+        Require(spec.a < spec.b, "manifest pairs must be canonical");
+        Require(spec.kind == "direct" || spec.kind == "relay" || spec.kind == "l1_graph",
+                "supported manifest kinds are direct, relay, l1_graph");
+        result.push_back(spec);
+    }
+    return result;
+}
+std::array<uint8_t,16> Eid(const std::string& text) {
+    std::array<uint8_t,16> value{};
+    if (inet_pton(AF_INET6, text.c_str(), value.data()) == 1) return value;
+    std::string hex;
+    for (char ch : text) if (ch != ':' && ch != '-') hex += ch;
+    if (hex.size() == 34 && hex.substr(0,2) == "0x") hex.erase(0,2);
+    Require(hex.size() == 32, "invalid 16-byte EID");
+    for (size_t i=0; i<16; ++i) {
+        size_t used=0; value[i]=static_cast<uint8_t>(std::stoul(hex.substr(2*i,2), &used, 16));
+        Require(used == 2, "invalid EID hex");
+    }
+    return value;
+}
+struct Link { CommLink link; uint32_t layer; };
+std::vector<Link> Links(HcclComm comm, uint32_t src, uint32_t dst) {
+    uint32_t *layers=nullptr, count=0;
+    CHECK(HcclRankGraphGetLayers(comm, &layers, &count));
+    std::vector<uint32_t> owned(layers, layers+count);
+    std::vector<Link> result;
+    for (auto layer:owned) {
+        CommLink* links=nullptr; uint32_t size=0;
+        CHECK(HcclRankGraphGetLinks(comm, layer, src, dst, &links, &size));
+        for (uint32_t i=0;i<size;++i) if (links[i].linkAttr.linkProtocol == COMM_PROTOCOL_UBC_CTP)
+            result.push_back(Link{links[i], layer});
+    }
+    std::sort(result.begin(),result.end(),[src,dst](const Link& a,const Link& b) {
+        if(a.layer!=b.layer) return a.layer<b.layer;
+        auto key=[src,dst](const Link& x) {
+            std::array<uint8_t,32> k{};
+            const auto* first=src<dst?x.link.srcEndpointDesc.commAddr.eid:x.link.dstEndpointDesc.commAddr.eid;
+            const auto* second=src<dst?x.link.dstEndpointDesc.commAddr.eid:x.link.srcEndpointDesc.commAddr.eid;
+            std::copy(first,first+16,k.begin());std::copy(second,second+16,k.begin()+16);
+            return k;
+        };
+        return key(a)<key(b);
+    });
+    return result;
+}
+bool OnDie(HcclComm comm, uint32_t src, const Link& link, uint32_t die) {
+    uint32_t actual=UINT32_MAX;
+    auto rc=HcclRankGraphGetEndpointInfo(comm, src, &link.link.srcEndpointDesc,
+        ENDPOINT_ATTR_DIE_ID, sizeof(actual), &actual);
+    return rc == HCCL_SUCCESS && actual == die;
+}
+
+struct Runtime {
+    hep::Device device{};
+    HcclComm comm=nullptr, metadata=nullptr;
+    CcuInsHandle instance=0;
+    CcuVariableHandle variables=0;
+    CcuEventHandle gate=0;
+    ThreadHandle thread=0;
+    aclrtStream routeStream=nullptr, spareStream=nullptr, setupStream=nullptr, callerStream=nullptr;
+    std::vector<Peer> peers;
+    std::vector<int> schedule;
+    uint64_t token=0, sequence=0;
+    int32_t deviceId=-1;
+    bool dispatched=false;
+    std::mutex mutex;
+
+    void* Pointer(uint64_t offset) const { return reinterpret_cast<void*>(device.arena+offset); }
+    void Sync(aclrtStream stream) { CHECK(aclrtSynchronizeStreamWithTimeout(stream, 30000)); }
+    template<typename T> std::vector<T> GatherHost(const std::vector<T>& local) {
+        void *send=nullptr,*recv=nullptr;
+        const size_t bytes=local.size()*sizeof(T);
+        CHECK(aclrtMalloc(&send, bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        CHECK(aclrtMalloc(&recv, bytes*device.config.world, ACL_MEM_MALLOC_HUGE_FIRST));
+        CHECK(aclrtMemcpy(send,bytes,local.data(),bytes,ACL_MEMCPY_HOST_TO_DEVICE));
+        CHECK(HcclAllGather(send,recv,bytes,HCCL_DATA_TYPE_UINT8,metadata,setupStream));
+        Sync(setupStream);
+        std::vector<T> result(local.size()*device.config.world);
+        CHECK(aclrtMemcpy(result.data(),bytes*device.config.world,recv,bytes*device.config.world,ACL_MEMCPY_DEVICE_TO_HOST));
+        CHECK(aclrtFree(send)); CHECK(aclrtFree(recv));
+        return result;
+    }
+    void Upload(uint64_t offset,const void* data,size_t bytes) {
+        CHECK(aclrtMemcpy(Pointer(offset),bytes,data,bytes,ACL_MEMCPY_HOST_TO_DEVICE));
+    }
+    void Allocate(const std::vector<uint32_t>& groups) {
+        const auto c=device.config;
+        auto& l=device.layout;
+        uint64_t total=0;
+        auto take=[&](uint64_t bytes) {
+            Require(bytes<=UINT64_MAX-511,"allocation alignment overflow");
+            const auto rounded=(bytes+511)/512*512;
+            Require(total<=UINT64_MAX-rounded,"arena size overflow");
+            uint64_t start=total;total+=rounded;return start;
+        };
+        l.send=take(uint64_t(c.capacity)*hep::Stride(c));
+        l.recv=take(uint64_t(c.capacity)*hep::Stride(c));
+        l.accum=take(uint64_t(c.capacity)*hep::Stride(c));
+        l.counts=take((c.world+3)*8ULL);
+        l.matrix=take(uint64_t(c.world)*(c.world+3)*8);
+        l.offsets=take(c.world*2ULL*8);
+        l.index=take(uint64_t(c.world)*c.tokens*4);
+        l.mapping=take(uint64_t(c.capacity)*sizeof(hep::Mapping));
+        l.state=take(sizeof(hep::State));
+        l.choices=take(uint64_t(c.world)*c.world*sizeof(hep::Choice));
+        l.loads=take(c.resources*8ULL);
+        const uint64_t pathCount=uint64_t(c.world)*c.world*c.maxPaths;
+        Require(pathCount<=UINT64_MAX/sizeof(hep::Path),"path table size overflow");
+        l.paths=take(pathCount*sizeof(hep::Path));
+        l.capacities=take(c.resources*4ULL);
+        l.groups=take(c.world*4ULL); l.bytes=total;
+        void* allocation=nullptr;
+        aclrtMallocAttrValue module{}; module.moduleId=3;
+        aclrtMallocAttribute attr{ACL_RT_MEM_ATTR_MODULE_ID,module};
+        aclrtMallocConfig config{&attr,1};
+        CHECK(aclrtMallocWithCfg(&allocation,total,ACL_MEM_TYPE_HIGH_BAND_WIDTH,&config));
+        device.arena=reinterpret_cast<uint64_t>(allocation);
+        CHECK(aclrtMemset(allocation,total,0,total));
+        CHECK(HcommCcuGetMemToken(device.arena,total,&token));
+        Upload(l.groups,groups.data(),groups.size()*4);
+        std::vector<uint32_t> capacities(c.resources,1000);
+        Upload(l.capacities,capacities.data(),capacities.size()*4);
+        std::printf("HEP_ARENA rank=%u bytes=%lu capacity=%u world=%u\n",c.rank,total,c.capacity,c.world);
+        std::fflush(stdout);
+    }
+    void Catalog(const std::vector<uint32_t>& nodes,const std::vector<uint32_t>& dies,
+                 bool l1,const std::vector<Spec>& specs) {
+        const auto c=device.config;
+        peers.resize(c.world);
+        std::vector<hep::Path> local(uint64_t(c.world)*c.maxPaths);
+        std::vector<std::array<uint8_t,32>> bindings(uint64_t(c.world)*c.maxPaths);
+        std::vector<HcclChannelDesc> descriptions;
+        std::vector<uint32_t> owners;
+        for (uint32_t peer=0;peer<c.world;++peer) {
+            if(peer==c.rank) continue;
+            const auto links=Links(comm,c.rank,peer);
+            auto onDies=[&](const Link& link) {
+                uint32_t remoteDie=UINT32_MAX;
+                auto rc=HcclRankGraphGetEndpointInfo(comm,peer,&link.link.dstEndpointDesc,
+                    ENDPOINT_ATTR_DIE_ID,sizeof(remoteDie),&remoteDie);
+                return OnDie(comm,c.rank,link,dies[c.rank])&&rc==HCCL_SUCCESS&&remoteDie==dies[peer];
+            };
+            const uint32_t baseLayer=nodes[c.rank]==nodes[peer]?0:1;
+            auto base=std::find_if(links.begin(),links.end(),[&](const Link& link) {
+                return link.layer==baseLayer && onDies(link);
+            });
+            Require(base!=links.end(),"no supported UB_CTP base path on selected IO die");
+            std::vector<std::pair<Link,hep::Path>> candidates;
+            auto path=[&](bool network,uint32_t helper) {
+                hep::Path p{1,network?2U:helper==UINT32_MAX?0U:1U,helper,0,0};
+                if(network) {p.resource0=c.world*c.world+2*c.rank;p.resource1=c.world*c.world+2*peer+1;}
+                else if(helper!=UINT32_MAX) {p.resource0=c.rank*c.world+helper;p.resource1=helper*c.world+peer;}
+                else p.resource0=p.resource1=c.rank*c.world+peer;
+                return p;
+            };
+            candidates.emplace_back(*base,path(baseLayer==1,UINT32_MAX));
+            for(const auto& spec:specs) {
+                Require(spec.a<c.world && spec.b<c.world,"manifest rank outside EP");
+                if(!((spec.a==c.rank&&spec.b==peer)||(spec.b==c.rank&&spec.a==peer))) continue;
+                const bool forward=spec.a==c.rank;
+                Require(base->link.srcEndpointDesc.loc.device.devPhyId==(forward?spec.srcPhy:spec.dstPhy) &&
+                        base->link.dstEndpointDesc.loc.device.devPhyId==(forward?spec.dstPhy:spec.srcPhy),
+                        "manifest physical endpoint mismatch");
+                Require(dies[c.rank]==(forward?spec.srcDie:spec.dstDie) &&
+                        dies[peer]==(forward?spec.dstDie:spec.srcDie),"manifest IO die mismatch");
+                if(spec.kind=="direct" && spec.srcEid=="-" && spec.dstEid=="-") continue;
+                const auto a=Eid(forward?spec.srcEid:spec.dstEid);
+                const auto b=Eid(forward?spec.dstEid:spec.srcEid);
+                if(spec.kind=="direct") {
+                    Require(std::equal(a.begin(),a.end(),base->link.srcEndpointDesc.commAddr.eid) &&
+                            std::equal(b.begin(),b.end(),base->link.dstEndpointDesc.commAddr.eid),"direct EID binding mismatch");
+                } else if(spec.kind=="l1_graph" && l1) {
+                    auto found=std::find_if(links.begin(),links.end(),[&](const Link& link) {
+                        return link.layer==1 && onDies(link) &&
+                            std::equal(a.begin(),a.end(),link.link.srcEndpointDesc.commAddr.eid) &&
+                            std::equal(b.begin(),b.end(),link.link.dstEndpointDesc.commAddr.eid);
+                    });
+                    Require(found!=links.end(),"manifest L1 endpoint missing from rank graph");
+                    candidates.emplace_back(*found,path(true,UINT32_MAX));
+                } else if(spec.kind=="relay") {
+                    Require(baseLayer==0,"participant relay must stay in physical node");
+                    uint32_t helper=UINT32_MAX;
+                    for(uint32_t r=0;r<c.world;++r) if(r!=c.rank&&r!=peer&&nodes[r]==nodes[c.rank]) {
+                        auto hl=Links(comm,c.rank,r);
+                        if(!hl.empty()&&hl.front().link.dstEndpointDesc.loc.device.devPhyId==spec.relayPhy) {
+                            Require(helper==UINT32_MAX,"ambiguous relay physical mapping");helper=r;
+                        }
+                    }
+                    Require(helper!=UINT32_MAX,"relay is not a participant on this physical node");
+                    Link relay=*base;
+                    std::copy(a.begin(),a.end(),relay.link.srcEndpointDesc.commAddr.eid);
+                    std::copy(b.begin(),b.end(),relay.link.dstEndpointDesc.commAddr.eid);
+                    candidates.emplace_back(relay,path(false,helper));
+                }
+            }
+            if(l1 && baseLayer==0 && std::none_of(candidates.begin(),candidates.end(),
+                [](const auto& candidate){return candidate.second.kind==2;})) {
+                auto found=std::find_if(links.begin(),links.end(),[&](const Link& link) {
+                    return link.layer==1 && onDies(link);
+                });
+                if(found!=links.end()) candidates.emplace_back(*found,path(true,UINT32_MAX));
+            }
+            Require(candidates.size()<=c.maxPaths,"max_paths too small for manifest");
+            for(size_t p=0;p<candidates.size();++p) {
+                local[uint64_t(peer)*c.maxPaths+p]=candidates[p].second;
+                auto& binding=bindings[uint64_t(peer)*c.maxPaths+p];
+                const auto& endpoint=candidates[p].first.link;
+                std::copy(endpoint.srcEndpointDesc.commAddr.eid,endpoint.srcEndpointDesc.commAddr.eid+16,binding.begin());
+                std::copy(endpoint.dstEndpointDesc.commAddr.eid,endpoint.dstEndpointDesc.commAddr.eid+16,binding.begin()+16);
+                HcclChannelDesc desc{};
+                CHECK(HcclChannelDescInit(&desc,1));
+                desc.remoteRank=peer;desc.notifyNum=3;
+                desc.channelProtocol=candidates[p].first.link.linkAttr.linkProtocol;
+                desc.localEndpoint=candidates[p].first.link.srcEndpointDesc;
+                desc.remoteEndpoint=candidates[p].first.link.dstEndpointDesc;
+                descriptions.push_back(desc);owners.push_back(peer);
+            }
+        }
+        auto global=GatherHost(local);
+        auto endpointBindings=GatherHost(bindings);
+        for(uint32_t a=0;a<c.world;++a) for(uint32_t b=a+1;b<c.world;++b)
+            for(uint32_t p=0;p<c.maxPaths;++p) {
+                const auto& f=global[(uint64_t(a)*c.world+b)*c.maxPaths+p];
+                const auto& r=global[(uint64_t(b)*c.world+a)*c.maxPaths+p];
+                Require(f.valid==r.valid&&f.kind==r.kind&&f.helper==r.helper,"nonreciprocal path catalog");
+                const auto& fb=endpointBindings[(uint64_t(a)*c.world+b)*c.maxPaths+p];
+                const auto& rb=endpointBindings[(uint64_t(b)*c.world+a)*c.maxPaths+p];
+                Require(std::equal(fb.begin(),fb.begin()+16,rb.begin()+16)&&
+                        std::equal(fb.begin()+16,fb.end(),rb.begin()),"nonreciprocal endpoint EIDs");
+            }
+        Upload(device.layout.paths,global.data(),global.size()*sizeof(hep::Path));
+        std::vector<ChannelHandle> channels(descriptions.size());
+        std::printf("HEP_CHANNEL_ACQUIRE rank=%u channels=%zu\n",c.rank,channels.size());
+        std::fflush(stdout);
+        CHECK(HcclChannelAcquire(comm,COMM_ENGINE_CCU,descriptions.data(),descriptions.size(),channels.data()));
+        for(size_t i=0;i<channels.size();++i) peers[owners[i]].channels.push_back(channels[i]);
+    }
+    void Register(uint32_t die) {
+        std::printf("HEP_REGISTER_START rank=%u kernels=%u die=%u\n",device.config.rank,device.config.world-1,die);
+        std::fflush(stdout);
+        CHECK(HcommCcuVariableAlloc(instance,die,hep::XnCount,&variables));
+        CHECK(HcommCcuEventAlloc(instance,die,1,&gate));
+        for(uint32_t i=0;i<hep::XnCount;++i) CHECK(HcommCcuVariableGetAddr(variables,i,&device.xn[i]));
+        CHECK(HcommCcuEventGetAddr(gate,0,&device.gate));
+        CHECK(HcommCcuKernelRegisterStart(instance));
+        for(uint32_t p=0;p<device.config.world;++p) if(p!=device.config.rank) {
+            KernelConfig config{variables,gate,token,&peers[p]};
+            const void* args[]={&config};
+            CHECK(HcommCcuKernelRegister(instance,die,"HierarchicalEpPeerV1",
+                reinterpret_cast<const void*>(Transfer),args,1,&peers[p].kernel));
+        }
+        CHECK(HcommCcuKernelRegisterEnd(instance));
+        for(auto& p:peers) if(p.kernel) {
+            uint32_t count=0;CHECK(HcommCcuGetTaskArgsNum(p.kernel,&count));
+            Require(count==0,"dynamic plan must come from XN");
+        }
+    }
+    void Exchange(aclrtStream stream) {
+        const auto c=device.config;
+        CHECK(HcclAllGather(Pointer(device.layout.counts),Pointer(device.layout.matrix),
+            c.world+3,HCCL_DATA_TYPE_UINT64,metadata,stream));
+        hep_plan_launch(stream,device);
+        for(int p:schedule) if(p>=0) {
+            ++sequence;
+            CHECK(HcommCcuKernelLaunch(thread,peers[p].kernel,nullptr,0));
+            hep_submit_launch(stream,device,static_cast<uint32_t>(p),sequence);
+            hep_wait_launch(stream,device,sequence,100000000);
+        }
+    }
+    void Bind(void* stream) {
+        int32_t current=-1;CHECK(aclrtGetDevice(&current));
+        Require(current==deviceId,"runtime used on wrong device");
+        Require(stream,"caller stream required");
+        if(callerStream) Require(callerStream==stream,"runtime is bound to one caller stream");
+        callerStream=stream;
+    }
+};
+
+}
+
+extern "C" const char* hep_last_error() {return lastError.c_str();}
+extern "C" uint32_t hep_root_bytes() {return sizeof(HcclRootInfo);}
+extern "C" int hep_get_root(void* root) {API_BEGIN CHECK(HcclGetRootInfo(static_cast<HcclRootInfo*>(root))); API_END}
+extern "C" int hep_create(uint32_t rank,uint32_t world,uint32_t tokens,uint32_t width,
+    uint32_t topk,uint32_t capacity,const uint32_t* groups,const uint32_t* nodes,const uint32_t* dies,
+    uint32_t maxPaths,uint32_t l1,const char* manifest,const void* root,const void* metadataRoot,void** handle) {
+    API_BEGIN
+    Require(handle&&groups&&nodes&&dies&&root&&metadataRoot,"null create argument"); *handle=nullptr;
+    Require(world>=2&&rank<world&&tokens>0&&width>0&&topk>0&&capacity>0&&maxPaths>0,"invalid dimensions");
+    Require(uint64_t(world)*world+2ULL*world<=UINT32_MAX,"resource index overflow");
+    Require(uint64_t(world)*tokens<=UINT32_MAX/topk,"record index overflow");
+    Require(16ULL+uint64_t(topk)*12+uint64_t(width)*4 < (1ULL<<32),"record size overflow");
+    auto runtime=std::make_unique<Runtime>(); auto& r=*runtime;
+    r.device.config={rank,world,tokens,width,topk,capacity,maxPaths,world*world+2*world};
+    CHECK(aclrtGetDevice(&r.deviceId));
+    std::vector<uint32_t> group(groups,groups+world),node(nodes,nodes+world),die(dies,dies+world);
+    for(uint32_t i=0;i<world;++i) Require(group[i]<world&&node[i]<world&&die[i]<=1,"invalid topology entry");
+    for(uint32_t a=0;a<world;++a) for(uint32_t b=a+1;b<world;++b)
+        Require(group[a]!=group[b]||node[a]==node[b],"a logical group cannot span physical nodes");
+    CHECK(aclrtCreateStream(&r.setupStream));
+    CHECK(HcclCommInitRootInfo(world,static_cast<const HcclRootInfo*>(root),rank,&r.comm));
+    CHECK(HcclCommInitRootInfo(world,static_cast<const HcclRootInfo*>(metadataRoot),rank,&r.metadata));
+    // A fixed-size handshake detects divergent shapes before variable-size setup collectives.
+    uint64_t hash=1469598103934665603ULL;
+    for(auto* v:{&group,&node,&die}) for(auto x:*v) {hash^=x;hash*=1099511628211ULL;}
+    std::vector<uint64_t> signature{world,tokens,width,topk,capacity,maxPaths,l1,hash};
+    auto signatures=r.GatherHost(signature);
+    for(uint32_t p=0;p<world;++p) Require(std::equal(signature.begin(),signature.end(),signatures.begin()+p*signature.size()),"rank configuration mismatch");
+    CHECK(aclrtCreateStream(&r.routeStream));
+    CHECK(HcclThreadAcquireWithStream(r.comm,COMM_ENGINE_CCU,r.routeStream,3,&r.thread));
+    if(die[rank]==1) {
+        r.spareStream=r.routeStream;
+        CHECK(aclrtCreateStream(&r.routeStream));
+        CHECK(HcclThreadAcquireWithStream(r.comm,COMM_ENGINE_CCU,r.routeStream,3,&r.thread));
+    }
+    uint32_t count=1;CHECK(HcclCommQueryCcuIns(r.comm,&r.instance,&count));
+    Require(count==1&&r.instance,"expected communicator-owned CCU instance");
+    r.Allocate(group);
+    r.Catalog(node,die,l1!=0,ReadManifest(manifest));
+    r.Register(die[rank]);
+    hep_init_launch(r.setupStream,r.device);
+    r.Sync(r.setupStream);
+    r.schedule=hep::Schedule(rank,world);
+    std::printf("HEP_CREATE_PASS rank=%u world=%u rounds=%zu\n",rank,world,r.schedule.size());
+    std::fflush(stdout);
+    *handle=runtime.release();
+    API_END
+}
+extern "C" int hep_dispatch(void* handle,void* stream,const void* hidden,const void* ranks,
+    const void* experts,const void* weights,const void* background,void* output,void* ids,void* count) {
+    API_BEGIN
+    Require(handle&&hidden&&ranks&&experts&&weights&&output&&ids&&count,"null dispatch argument");
+    auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);r.Bind(stream);
+    Require(!r.dispatched,"combine must consume the previous dispatch before reuse");
+    hep_pack_launch(stream,r.device,hep::DispatchPrimary,reinterpret_cast<uint64_t>(hidden),
+        reinterpret_cast<uint64_t>(ranks),reinterpret_cast<uint64_t>(experts),reinterpret_cast<uint64_t>(weights),
+        reinterpret_cast<uint64_t>(background),0);
+    r.Exchange(stream);
+    hep_pack_launch(stream,r.device,hep::DispatchExpand,0,0,0,0,reinterpret_cast<uint64_t>(background),0);
+    r.Exchange(stream);
+    hep_finish_launch(stream,r.device,0,reinterpret_cast<uint64_t>(output),reinterpret_cast<uint64_t>(ids),reinterpret_cast<uint64_t>(count));
+    r.dispatched=true;
+    API_END
+}
+extern "C" int hep_combine(void* handle,void* stream,const void* output,const void* background,
+    uint32_t weighted,void* combined) {
+    API_BEGIN
+    Require(handle&&output&&combined,"null combine argument");
+    auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);r.Bind(stream);
+    Require(r.dispatched,"combine requires this runtime's current dispatch");
+    hep_pack_launch(stream,r.device,hep::CombinePrimary,reinterpret_cast<uint64_t>(output),0,0,0,reinterpret_cast<uint64_t>(background),weighted);
+    r.Exchange(stream);
+    hep_pack_launch(stream,r.device,hep::CombineReturn,0,0,0,0,reinterpret_cast<uint64_t>(background),0);
+    r.Exchange(stream);
+    hep_finish_launch(stream,r.device,1,reinterpret_cast<uint64_t>(combined),0,0);
+    r.dispatched=false;
+    API_END
+}
+extern "C" int hep_synchronize(void* handle,uint64_t* status) {
+    API_BEGIN
+    Require(handle&&status,"null synchronize argument");
+    auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);
+    if(r.callerStream) r.Sync(r.callerStream);
+    r.Sync(r.routeStream);
+    CHECK(aclrtMemcpy(status,sizeof(hep::State),r.Pointer(r.device.layout.state),sizeof(hep::State),ACL_MEMCPY_DEVICE_TO_HOST));
+    Require(status[0]==0,"device reported routing/capacity/timeout error; inspect status[0]");
+    API_END
+}
+extern "C" int hep_close(void* handle) {
+    API_BEGIN
+    if(!handle) return 0;
+    auto* r=static_cast<Runtime*>(handle);
+    if(r->callerStream) r->Sync(r->callerStream);
+    r->Sync(r->routeStream);
+    CHECK(HcclCommDestroy(r->comm)); CHECK(HcclCommDestroy(r->metadata));
+    CHECK(aclrtDestroyStream(r->routeStream));
+    if(r->spareStream) CHECK(aclrtDestroyStream(r->spareStream));
+    CHECK(aclrtDestroyStream(r->setupStream));
+    CHECK(aclrtFree(reinterpret_cast<void*>(r->device.arena)));
+    delete r;
+    API_END
+}
+extern "C" int hep_debug_plan(void* handle,uint64_t* output) {
+    API_BEGIN
+    Require(handle&&output,"null debug argument");
+    auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);
+    if(r.callerStream) r.Sync(r.callerStream);
+    r.Sync(r.routeStream);
+    const auto c=r.device.config;
+    std::vector<hep::Choice> choices(c.world);
+    std::vector<hep::Path> paths(uint64_t(c.world)*c.maxPaths);
+    CHECK(aclrtMemcpy(choices.data(),choices.size()*sizeof(hep::Choice),
+        r.Pointer(r.device.layout.choices+uint64_t(c.rank)*c.world*sizeof(hep::Choice)),
+        choices.size()*sizeof(hep::Choice),ACL_MEMCPY_DEVICE_TO_HOST));
+    CHECK(aclrtMemcpy(paths.data(),paths.size()*sizeof(hep::Path),
+        r.Pointer(r.device.layout.paths+uint64_t(c.rank)*c.world*c.maxPaths*sizeof(hep::Path)),
+        paths.size()*sizeof(hep::Path),ACL_MEMCPY_DEVICE_TO_HOST));
+    for(uint32_t p=0;p<c.world;++p) {
+        const auto choice=choices[p];
+        const auto path=paths[uint64_t(p)*c.maxPaths+choice.path];
+        const uint64_t row[]={p,choice.directBytes,choice.relayBytes,choice.path,path.kind,path.helper};
+        std::copy(row,row+6,output+6*p);
+    }
+    API_END
+}
