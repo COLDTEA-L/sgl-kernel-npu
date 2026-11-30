@@ -87,7 +87,7 @@ class HierarchicalEP:
                 self._tensor(experts, (self.tokens, self.topk), torch.int32),
                 self._tensor(weights, (self.tokens, self.topk), torch.float32),
                 self._background(l1_background)]
-        output = torch.zeros((self.capacity, self.width), device=self.device)
+        output = torch.zeros((self.capacity, self.width), dtype=torch.float32, device=self.device)
         ids = torch.zeros(self.capacity, dtype=torch.int32, device=self.device)
         count = torch.zeros(1, dtype=torch.int64, device=self.device)
         self.pending.extend((output, ids, count))
@@ -101,7 +101,7 @@ class HierarchicalEP:
             raise RuntimeError("dispatch required")
         ptr = self._tensor(expert_output, (self.capacity, self.width), torch.float32)
         background = self._background(l1_background)
-        output = torch.zeros((self.tokens, self.width), device=self.device)
+        output = torch.zeros((self.tokens, self.width), dtype=torch.float32, device=self.device)
         self.pending.append(output)
         self._check(self.lib.hep_combine(self.handle, self._stream(), ptr, background,
                                         int(already_weighted), output.data_ptr()))
