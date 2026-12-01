@@ -91,14 +91,16 @@ BF16 转换使用最近偶数舍入，并保留 NaN/Inf 语义。`already_weight
 EP8 完整 dtype 回归：
 
 ```bash
-bash run_ep8_dtypes.sh
+# 按实际 rank/物理卡顺序设置；以下为现场报告中的八卡映射。
+export DIE_MAP=0,0,0,0,1,1,1,1
+bash run_ep8_dtypes.sh --dies "$DIE_MAP"
 ```
 
 该脚本包含 MXFP8/BF16 的四种逻辑分组与错误传播测试、其他 dtype 组合，以及 H=65 的预量化输入测试。详细日志需同时出现 `HEP_DTYPE_PROFILE` 和最终 `EP8_DTYPE_SUITE_PASS`。如果只想先跑目标路径：
 
 ```bash
 timeout --kill-after=10s 600s torchrun --standalone --nproc_per_node=8 test_distributed.py \
-  --group-size 4 --dispatch-dtype mxfp8 --combine-dtype bf16
+  --group-size 4 --dies "$DIE_MAP" --dispatch-dtype mxfp8 --combine-dtype bf16
 ```
 
 硬件测试以官方 device quant 输出为参考，逐字节比较 Dispatch payload **及其 scale**；两者与 expert ID 一起核对，能发现 scale 丢失、错位或重复。然后运行可核对的专家计算，输出 BF16，再与独立分层归并参考比较。BF16 输出容差为 `rtol=0.008, atol=0.015625`，FP32 为 `2e-5`；Dispatch 字节检查不使用容差。测试用 Gloo 交换参考数据属于验收脚本，未加入算子的 planning 路径。

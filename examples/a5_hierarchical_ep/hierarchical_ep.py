@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 import torch_npu  # noqa: F401
+from topology_config import normalize_dies
 
 
 class HierarchicalEP:
@@ -44,7 +45,7 @@ class HierarchicalEP:
         self.lib.hep_synchronize.argtypes = [p, p]
         self.lib.hep_debug_plan.argtypes = [p, p]
         self.lib.hep_close.argtypes = [p]
-        dies = dies or [0]*self.world
+        dies = normalize_dies(dies, self.world)
         if any(len(v) != self.world for v in (groups, nodes, dies)):
             raise ValueError("topology arrays must have WORLD_SIZE entries")
         arrays = [(u*self.world)(*v) for v in (groups, nodes, dies)]

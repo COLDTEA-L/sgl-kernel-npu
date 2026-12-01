@@ -274,7 +274,9 @@ struct Runtime {
             auto base=std::find_if(links.begin(),links.end(),[&](const Link& link) {
                 return link.layer==baseLayer && OnDie(comm,c.rank,link,dies[c.rank]);
             });
-            Require(base!=links.end(),"no supported UB_CTP base path on selected IO die");
+            if(base==links.end()) throw std::runtime_error("no supported UB_CTP base path: rank="+std::to_string(c.rank)+
+                " peer="+std::to_string(peer)+" layer="+std::to_string(baseLayer)+
+                " local_die="+std::to_string(dies[c.rank])+"; check per-rank dies (CLI --dies)");
             std::vector<std::pair<Link,hep::Path>> candidates;
             auto path=[&](bool network,uint32_t helper) {
                 hep::Path p{1,network?2U:helper==UINT32_MAX?0U:1U,helper,0,0};
@@ -452,6 +454,7 @@ extern "C" int hep_create_v2(uint32_t rank,uint32_t world,uint32_t tokens,uint32
     Require(count==1&&r.instance,"expected communicator-owned CCU instance");
     r.Allocate(group);
     r.Catalog(node,die,l1!=0,ReadManifest(manifest));
+    // Die IDs are device-local: peers may register on a different numbered die.
     r.Register(die[rank]);
     hep_init_launch(r.setupStream,r.device);
     r.Sync(r.setupStream);

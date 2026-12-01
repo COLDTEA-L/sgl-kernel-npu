@@ -7,6 +7,8 @@ uint32_t hep_root_bytes(void);
 int hep_get_root(void* root);
 const char* hep_last_error(void);
 // groups/nodes/dies have world entries. A null manifest enables graph paths only.
+// dies[r] is rank r's LOCAL IO die. Different ranks may use different die IDs.
+// One runtime uses one local die for all its channels, XN, CKE and CCU kernels.
 // capacity is the maximum packed or expert row count on EACH rank.
 int hep_create(uint32_t rank, uint32_t world, uint32_t tokens, uint32_t width,
     uint32_t topk, uint32_t capacity, const uint32_t* groups, const uint32_t* nodes,

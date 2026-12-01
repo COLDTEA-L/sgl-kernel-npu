@@ -54,3 +54,11 @@ BUILD PASS /tmp/a5_hierarchical_ep/build
 ```
 
 这不是官方 NPU 量化算子、多卡 FP8/BF16 通信或模型精度的实测结果。新增的 `run_ep8_dtypes.sh` 尚待有卡机器执行；操作步骤和源码依据见 [DTYPES.md](DTYPES.md)。
+
+## 逐 rank IO die 配置修正（2026-12-01）
+
+用户转交的 DeepSeek 现场报告：`36f111c` 在 `yuanwen_dsk` / CANN 9.3.0 编译通过，双卡（两端本地 die 0）FP32 六轮数值 PASS；八卡配置需要 `dies=[0,0,0,0,1,1,1,1]`，单值 `--die` 无法表达。此报告来自现场，不是本构建服务器的硬件复现。
+
+本次新增逐 rank `--dies`，同步修正 manifest 的源/目的本地 die 独立过滤。在上述无卡 CANN 9.2 容器完整运行 `bash build.sh`：`CPU_SUITE PASS`、五项拓扑工具测试、`TORCH_BF16_ORACLE_PASS`、`ABI_CHECK PASS`、`BUILD PASS`。Python/Shell 语法检查通过。新增离线覆盖：混合 die、rank 与物理设备顺序不同、显式 EP32 映射、错误长度/非法值/互斥参数、跨节点合并保留各端 die 和 EID。
+
+尚待现场执行：不同本地 die 的双卡、EP8 基础/混合 dtype、重新生成 manifest 后的 helper/L1 测试及真实 EP32。默认配置仍为全 0；现场必须显式传已验证的 `--dies`，具体命令见 README 第 5–8 节。编译或目录校验通过不算硬件数值 PASS。

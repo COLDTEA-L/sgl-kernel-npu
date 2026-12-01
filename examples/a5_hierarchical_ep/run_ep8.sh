@@ -3,7 +3,7 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 log_dir=${LOG_DIR:-"logs/ep8_$(date +%Y%m%d_%H%M%S)_$$"}
 mkdir -p "$log_dir"
-# Extra arguments are forwarded, e.g. --die 1 or a verified manifest.
+# Extra arguments are forwarded, e.g. --dies 0,0,0,0,1,1,1,1 or a verified manifest.
 for group in 1 8 4 2; do
   timeout --kill-after=10s 600s torchrun --standalone --nproc_per_node=8 test_distributed.py \
     --group-size "$group" --ranks-per-node 8 "$@" 2>&1 | tee "$log_dir/group_${group}.log"

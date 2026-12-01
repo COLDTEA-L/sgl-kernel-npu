@@ -2,7 +2,7 @@
 
 本目录是独立可编译的 Dispatch / Combine 正确性实现。EP 大小来自通信域 `WORLD_SIZE`，没有固定为 8 或 32；目标配置是 4 节点 × 8 卡的 EP32，单机 EP8 使用同一份内核和运行时。
 
-**当前证据：CANN 9.2、A5 `dav-c310-vec` 编译及库加载通过；CPU 数值回归通过。编译服务器没有 NPU，尚未运行本目录的双卡、EP8 或真实 EP32 通信测试。单卡 AIV→XN→CKE→CCU 已验证，不等于本目录的多卡协议已验证。** 运行本文的检查后再报告对应层级的通过结果。
+**当前证据：本地无卡 CANN 9.2 编译、库加载及 CPU 数值回归通过。用户提供的 DeepSeek 现场报告显示 `36f111c` 在 CANN 9.3.0 编译通过，双卡 FP32 六轮通信通过；EP8 尚未通过，真实 EP32 尚待验证。本文新增的混合 die 配置修正仍需上卡复测。** 运行本文的检查后再报告对应层级的通过结果。
 
 ## 1. 实现范围和接口
 
@@ -29,6 +29,7 @@ Dispatch 返回固定容量 `expert_input[capacity,H]`、`expert_ids[capacity]` 
 - 默认 capacity=`world*T*K` 是保守正确性容量；大形状会非常占 HBM。C API 可设置较小的共同容量，溢出报错，不静默丢 token。
 - AIV 路由与归并目前使用标量循环；通信按 round-robin 配对依次完成；每阶段收集全局计数矩阵，各 rank 的 AIV 确定性地重复计算同一计划。这是正确性基线，尚不是吞吐优化版，也没有接入现有 DeepEP wheel / SGLang 调用路径。
 - C API 异步下发。Python 适配器在进入外部 C API 前同步生产者 stream，以处理 torch_npu 的 host task queue，因此 Python 示例不能证明“整个调用无 CPU 同步”，也不能用于性能结论。动态路由和路径选择始终由 AIV 完成，Python 不下载 counts 再规划。
+- `dies[r]` 是 rank r 所在设备的**本地** IO die 编号，不是全机共享编号；允许不同 rank 分别使用 0 和 1。同一 rank 的通道、XN、CKE、CCU kernel 当前仍须使用同一个本地 die。Python 调用方通过 `dies=[...]` 配置；省略时保持全 0 的兼容默认，不会自动探测。
 
 ## 2. 从 host 下发到 device 的完整流程
 
@@ -91,6 +92,8 @@ bash build.sh 2>&1 | tee build.log
 
 需要 A5 CANN 头文件、`bisheng`、g++、`pto/pto-inst.hpp`，以及支持 XN/CKE 预约映射的 hcomm 运行库。其他 CANN 版本需在目标机重新编译，不要只复制一个版本的二进制替换另一个版本的库。
 
+`yuanwen_dsk` 现场使用 CANN 9.3.0 时，改为加载该容器实际 9.3.0 的 `set_env.sh` 并原地编译；9.2.0 不是强制版本门槛，不需要降级或复制 9.2 二进制。
+
 成功标记依次为 `CPU_SUITE PASS`、`ABI_CHECK PASS`、`BUILD PASS`。产物为 `build/libhierarchical_ep.so` 和同目录的 `libhep_device.so`。只运行离线检查：`bash build.sh --cpu-only`。
 
 当前无卡服务器的构建方式：
@@ -104,18 +107,29 @@ docker exec cam_lyw_92 bash -lc 'source /usr/local/Ascend/cann-9.2.0/set_env.sh;
 
 ## 5. 先验证双卡与 EP8 基础协议
 
+先核对 rank→物理卡→本地 die 映射。现场报告中，当前八卡顺序对应 `0,0,0,0,1,1,1,1`；这不是所有机器的固定规律。下文 EP8 命令使用该已报告映射，换机器或调整卡序后必须按实际情况修改：
+
+```bash
+export DIE_MAP=0,0,0,0,1,1,1,1
+```
+
+`--dies` 在通信测试中必须提供 **WORLD_SIZE 个按全局 rank 排列**的值，各进程传同一整份列表；不自动重复或截断。`--die 0|1` 仅适用于所有 rank 本地 die 相同的情况，与 `--dies` 互斥。默认仍为全 0。逻辑 group-size 不影响 die 映射。每 rank 会输出 `HEP_DIE_CONFIG`，后续 `HEP_CATALOG_VERIFIED`、`HEP_REGISTER_START` 的本地 die 应与之对应。
+
 建议先双卡，隔离 XN/CKE 与跨 rank completion：
 
 ```bash
 timeout --kill-after=10s 300s torchrun --standalone --nproc_per_node=2 test_distributed.py \
-  --group-size 2 --ranks-per-node 8 --iterations 6
+  --group-size 2 --ranks-per-node 8 --iterations 6 --dies 0,0
 ```
 
 再执行 EP8 回归：
 
 ```bash
-bash run_ep8.sh
+bash run_ep8.sh --dies "$DIE_MAP"
+bash run_ep8_dtypes.sh --dies "$DIE_MAP"
 ```
+
+双卡示例假定当前可见设备为物理卡 0、1。还应使用现场已验证的设备可见性配置选择物理卡 0、4，确认 LOCAL_RANK 0/1 确实映射到这两张卡后，以 `--dies 0,1` 复测双卡。不能仅在原来的物理卡 0、1 上改成 `--dies 0,1` 来冒充不同 die 端点测试；八卡完整测试仍不可省略。
 
 该脚本依次跑四种逻辑分组，**物理节点始终只有一个**：
 
@@ -142,15 +156,17 @@ bash run_ep8.sh
 在测试机器上生成候选，而不是复制别的机器的 EID：
 
 ```bash
-python3 prepare_manifest.py --devices 0,1,2,3,4,5,6,7 --die 0 \
+python3 prepare_manifest.py --devices 0,1,2,3,4,5,6,7 --dies "$DIE_MAP" \
   --output-dir logs/topology_ep8
 ```
 
 工具读取当前机器 rootinfo、Atlas 拓扑和 live hccn；缺少数据时可指定 `--root-info`、`--topology-json`、`--hccn-tool`。输出 `peer_plan.tsv` 和包含来源证据的 `topology.json`。拓扑发现复用本仓库原实现 `430ff0b` 的 `a5_ccu_machine_topology.py`。无唯一、可验证的路径会排除或报错，不猜 EID。
 
+这里 `--dies` 按 `--devices` 的顺序填写，每个物理设备一个值；direct 和 relay 分别校验源 die、目的 die，二者不必相等。`topology.json` 记录完整 `dies` 数组。现场旧 manifest 必须重新生成，不能只手工改 die 列或复制 EID。
+
 ```bash
 timeout --kill-after=10s 600s torchrun --standalone --nproc_per_node=8 test_distributed.py \
-  --group-size 4 --manifest logs/topology_ep8/peer_plan.tsv --require-multipath \
+  --group-size 4 --dies "$DIE_MAP" --manifest logs/topology_ep8/peer_plan.tsv --require-multipath \
   --iterations 12 --tokens 8 --width 256
 ```
 
@@ -166,10 +182,10 @@ timeout --kill-after=10s 600s torchrun --standalone --nproc_per_node=8 test_dist
 
 ```bash
 timeout --kill-after=10s 600s torchrun --standalone --nproc_per_node=8 test_distributed.py \
-  --group-size 4 --enable-l1 --require-multipath
+  --group-size 4 --dies "$DIE_MAP" --enable-l1 --require-multipath
 
 timeout --kill-after=10s 600s torchrun --standalone --nproc_per_node=8 test_distributed.py \
-  --group-size 4 --enable-l1 --background-bytes 1073741824
+  --group-size 4 --dies "$DIE_MAP" --enable-l1 --background-bytes 1073741824
 ```
 
 第一条要求 alternate 确实产生流量；没有可用 L1 路径时不能当成多路径通过。第二条故意给每个 rank 的 TX/RX 增加很大的同窗背景量，应减少/关闭可选 L1，并保持数值正确；这里不加 `--require-multipath`。日志可对比 `kind=2` 的流量。**这只是注入预算，不会真实产生 1 GiB 背景网络流量。** 真正竞争实验需另行运行背景传输并校准测量窗。
@@ -180,14 +196,17 @@ helper 与 L1 同时启用：在第 6 节命令中追加 `--enable-l1`。默认�
 
 四台 A5、每台八卡，安装相同版本并构建同一提交。全局 rank 按节点连续排列：0–7 / 8–15 / 16–23 / 24–31。四台都执行以下命令，分别设置 `NODE_RANK=0/1/2/3`，`MASTER_ADDR` 为节点 0 可达地址：
 
+先按四台机器分别验证的本地映射，拼成同一份 32 项 `EP_DIES`。以下值**仅在四台均确认相同卡序及本地映射时适用**；不同节点可以有不同映射，逐段替换，各节点仍传完整且相同的 32 项列表。
+
 ```bash
 export NODE_RANK=0
 export MASTER_ADDR=填写节点0地址
 export MASTER_PORT=29500
+export EP_DIES=0,0,0,0,1,1,1,1,0,0,0,0,1,1,1,1,0,0,0,0,1,1,1,1,0,0,0,0,1,1,1,1
 timeout --kill-after=15s 1200s torchrun \
   --nnodes=4 --nproc_per_node=8 --node_rank="$NODE_RANK" \
   --master_addr="$MASTER_ADDR" --master_port="$MASTER_PORT" \
-  test_distributed.py --group-size 8 --ranks-per-node 8 --iterations 12
+  test_distributed.py --group-size 8 --ranks-per-node 8 --iterations 12 --dies "$EP_DIES"
 ```
 
 **不要在单机上启动 32 个进程来冒充 EP32。不要把 EP8 的 `ranks-per-node` 改成 4 来伪造物理跨机路径。** EP8 逻辑分组只修改 `group-size`。
@@ -200,7 +219,7 @@ timeout --kill-after=15s 1200s torchrun \
 python3 merge_manifests.py node0.tsv node1.tsv node2.tsv node3.tsv --output ep32.tsv
 ```
 
-输入顺序必须对应 NODE_RANK。该工具只平移 local rank 编号，不更改物理卡号或 EID；相同物理卡号在不同节点可重复。将同一份 `ep32.tsv` 放到四台相同路径，再给上述 torchrun 命令追加：
+输入顺序必须对应 NODE_RANK。各节点生成 manifest 时使用本节点的八项 `--dies`。合并工具只平移 local rank 编号，不更改端点 die、物理卡号或 EID；相同物理卡号在不同节点可重复。将同一份 `ep32.tsv` 放到四台相同路径，再给上述 torchrun 命令追加：
 
 ```text
 --manifest /绝对路径/ep32.tsv --enable-l1 --require-multipath
@@ -214,8 +233,8 @@ python3 merge_manifests.py node0.tsv node1.tsv node2.tsv node3.tsv --output ep32
 |---|---|---|
 | 离线算法 | EP2/3/8/17/32/64/128；不同分组；独立数值 oracle；重复 expert；权重；溢出；L1 TX/RX；动态 helper | 通过 |
 | 混合 dtype | EP8/EP32 六种组合、FP8/scale 字节保持、阶段复用、BF16 舍入 | 离线通过，NPU 待验证 |
-| 编译 | AIV 真编译、CCU host 编译、链接、ABI 加载 | CANN 9.2 容器通过 |
-| 双卡 | 远端地址/token 握手，XN/CKE epoch 与零字节 round | 待有卡验证 |
+| 编译 | AIV 真编译、CCU host 编译、链接、ABI 加载 | 本地 CANN 9.2 通过；现场报告 36f111c 在 9.3.0 通过 |
+| 双卡 | 远端地址/token 握手，XN/CKE epoch 与零字节 round | 现场报告 36f111c 双卡 FP32 六轮通过；混合 die 待复测 |
 | EP8 | 单组、2×4、4×2、singleton、热点、零接收、长循环、错误传播 | 待有卡验证 |
 | EP8 alternate | helper 数据正确性、实际端口流量、无应用层中转 HBM；L1 和预算注入 | 待有卡验证 |
 | 真 EP32 | 多节点发现、跨机地址/token、两级收发归并、拥塞、资源上限 | 待跨机验证 |
@@ -237,3 +256,11 @@ python3 merge_manifests.py node0.tsv node1.tsv node2.tsv node3.tsv --output ep32
 在 `yuanwen_dsk` 的实际 CANN 9.3 环境重新编译后，先复测双卡基础协议，再测混合 dtype 和 EP8。保持现场已验证的 CCU 调度环境；`HcclCommQueryCcuIns rc=7` 属于更早的初始化失败，不能仅凭该返回码区分调度配置与资源占用。卡被其他任务占用时应安排空闲窗口，不将未执行记为通过。
 
 本次修正有本地代码对照和现场探针报告作为依据，构建服务器仍只有无卡 CANN 9.2 容器。`HEP_CATALOG_VERIFIED` 只表示目录校验通过，完整通信仍须到最终数值 PASS 才算通过。
+
+### EP8：前四 rank 与后四 rank 的本地 die 不同
+
+现场报告中 `--die 0` 无法覆盖 rank 4–7，而 `--die 1` 无法覆盖 rank 0–3。原因是旧测试入口广播单值 die，manifest 工具也要求两端 die 相同；这是配置入口的缺陷，不是“这台机器不能跑 EP8”。旧 EP8 后端在 `SelectRoute()` 从源端点读出本地 die，并在 `GetPeerPlanResources()` 检查同一个 rank 的路径 die 一致，然后按 `r.dieId` 选择线程、注册 CCU；它没有要求所有 rank 的 `r.dieId` 相等。当前 runtime 也按 `dies[rank]` 分配 XN、CKE、注册 kernel，并为 die 1 使用第二条 CCU 线程。
+
+本次新增 `--dies` 并修正 manifest 两端独立过滤。按第 5 节传入已验证映射，再依次跑不同本地 die 的双卡、EP8 基础、dtype、helper、L1；不要通过删除本端 die 检查或双向 EID 检查绕过配置错误。`HEP_DIE_CONFIG` 只记录请求配置，`HEP_CATALOG_VERIFIED` 才表示端点检查通过；都不能代替数值 PASS。
+
+若仍报 `HcommCcuKernelRegister rc=7`，保留失败 rank、`HEP_REGISTER_START` 的 die、驱动日志及同期占用快照，在空闲卡上对照复测。同一时刻存在 VLLMWorker 说明有资源竞争的可能，但不能仅凭该错误码判定唯一原因；尤其仍需覆盖 die 1 注册路径。

@@ -8,6 +8,7 @@ import torch
 import torch.distributed as dist
 import torch_npu  # noqa: F401
 from hierarchical_ep import HierarchicalEP
+from topology_config import add_die_arguments, resolve_dies
 
 
 def fixture(rank, world, tokens, width, topk, epoch, mode):
@@ -62,7 +63,7 @@ def main():
     p.add_argument("--width", type=int, default=128)
     p.add_argument("--topk", type=int, default=6)
     p.add_argument("--iterations", type=int, default=6)
-    p.add_argument("--die", type=int, choices=(0, 1), default=0)
+    add_die_arguments(p)
     p.add_argument("--enable-l1", action="store_true")
     p.add_argument("--manifest")
     p.add_argument("--max-paths", type=int, default=8)
@@ -79,14 +80,20 @@ def main():
     dispatch_dtype, combine_dtype = dtypes[args.dispatch_dtype], dtypes[args.combine_dtype]
     if min(args.group_size, args.ranks_per_node, args.iterations) <= 0 or args.background_bytes < 0:
         p.error("positive group sizes/iterations and nonnegative background required")
+    try:
+        dies = resolve_dies(args.die, args.dies, int(os.environ["WORLD_SIZE"]))
+    except ValueError as error:
+        p.error(str(error))
     local = int(os.environ["LOCAL_RANK"])
     torch.npu.set_device(local)
     dist.init_process_group("gloo", timeout=timedelta(seconds=180))
     rank, world = dist.get_rank(), dist.get_world_size()
+    print("HEP_DIE_CONFIG", json.dumps(dict(rank=rank, local_rank=local,
+          local_die=dies[rank], dies=dies)), flush=True)
     ep = HierarchicalEP(args.tokens, args.width, args.topk,
                         groups=[r//args.group_size for r in range(world)],
                         nodes=[r//args.ranks_per_node for r in range(world)],
-                        dies=[args.die]*world, max_paths=args.max_paths,
+                        dies=dies, max_paths=args.max_paths,
                         capacity=1 if args.inject == "capacity" else None,
                         enable_l1=args.enable_l1, manifest=args.manifest,
                         dispatch_dtype=dispatch_dtype, combine_dtype=combine_dtype)
