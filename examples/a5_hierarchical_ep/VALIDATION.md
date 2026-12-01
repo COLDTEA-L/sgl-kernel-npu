@@ -62,3 +62,13 @@ BUILD PASS /tmp/a5_hierarchical_ep/build
 本次新增逐 rank `--dies`，同步修正 manifest 的源/目的本地 die 独立过滤。在上述无卡 CANN 9.2 容器完整运行 `bash build.sh`：`CPU_SUITE PASS`、五项拓扑工具测试、`TORCH_BF16_ORACLE_PASS`、`ABI_CHECK PASS`、`BUILD PASS`。Python/Shell 语法检查通过。新增离线覆盖：混合 die、rank 与物理设备顺序不同、显式 EP32 映射、错误长度/非法值/互斥参数、跨节点合并保留各端 die 和 EID。
 
 尚待现场执行：不同本地 die 的双卡、EP8 基础/混合 dtype、重新生成 manifest 后的 helper/L1 测试及真实 EP32。默认配置仍为全 0；现场必须显式传已验证的 `--dies`，具体命令见 README 第 5–8 节。编译或目录校验通过不算硬件数值 PASS。
+
+## 逐 kernel 注册轮次修正
+
+后续用户转交的现场报告：`e6b6d44` 在 CANN 9.3.0 完整编译通过；八卡空闲时仍能复现注册 rc=7。独立探针在同一个 Start/End 内第 3 个 kernel 注册失败，而每个 kernel 独立 Start/Register/End 连续 10 次成功，两个本地 die 上均有此观察。这是现场特定环境的证据，不是所有版本/所有 kernel 的注册数量上限规格。
+
+对照旧 EP8 注册封装后，当前代码改为每个 peer 独立完成注册轮次。追加逐 peer 诊断、全部注册结束后的 kernel task args 查询及预约 XN/CKE 映射一致性检查。仍为初始化时注册一次，运行阶段串行复用共享资源。
+
+在无卡 `cam_lyw_92` / CANN 9.2 重新完整运行 `bash build.sh`，CPU 全流程、五项拓扑工具测试、200000 样本 BF16 oracle、AIV/host 编译及 ABI 加载均通过，最终 `BUILD PASS`；`git diff --check` 通过。没有新增只检查 Start/End 源码位置的模拟测试，也没有把无卡构建记作 CCU 注册实测。
+
+此修正尚待 CANN 9.3 有卡机器验证。README 故障定位节给出 EP4 跨过第 3 个 kernel 的复测命令、EP8 每 rank 7 个 kernel 的验收日志及 100 轮基础数值回归。EP32 的每 rank 31 个真实 kernel 仍需单独验证资源和执行；不能由 10 个探针 kernel 外推。

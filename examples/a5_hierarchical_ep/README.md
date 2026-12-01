@@ -39,7 +39,7 @@ Dispatch 返回固定容量 `expert_input[capacity,H]`、`expert_ids[capacity]` 
 2. host 校验各 rank 的配置一致性，分别保留 `groups`（逻辑去重/归并组）和 `nodes`（真实物理节点）。同一逻辑组不得跨物理节点。
 3. 查询 rank graph。物理同节点基础路径取 layer 0，跨节点基础路径取 layer 1；当前仅支持 UB_CTP。没有匹配 IO die 的路径就报错，不回退到假跨机或 HBM relay。
 4. 对本节点的 helper 候选，读取当前机器验证生成的 EID manifest；通道逻辑对端仍是最终接收 rank。可选启用 rank graph 的同节点 L1 路径。核对双向目录、EID 和 IO die。
-5. 分配 payload / 元数据工作区和内存 token；申请映射 XN 与 CKE；每个 peer 注册固定 CCU kernel，要求动态 task args 数为 0。XN 初值清零，初始化完成后才接受算子调用。
+5. 分配 payload / 元数据工作区和内存 token；申请映射 XN 与 CKE；每个 peer 独立执行 `RegisterStart → Register → RegisterEnd` 注册固定 CCU kernel，要求动态 task args 数为 0。全部注册后核对所有 kernel handle 和预约资源映射。XN 初值清零，初始化完成后才接受算子调用。
 
 ### Dispatch：源 rank 0 的 token 同时命中 rank 9、10
 
@@ -263,4 +263,30 @@ python3 merge_manifests.py node0.tsv node1.tsv node2.tsv node3.tsv --output ep32
 
 本次新增 `--dies` 并修正 manifest 两端独立过滤。按第 5 节传入已验证映射，再依次跑不同本地 die 的双卡、EP8 基础、dtype、helper、L1；不要通过删除本端 die 检查或双向 EID 检查绕过配置错误。`HEP_DIE_CONFIG` 只记录请求配置，`HEP_CATALOG_VERIFIED` 才表示端点检查通过；都不能代替数值 PASS。
 
-若仍报 `HcommCcuKernelRegister rc=7`，保留失败 rank、`HEP_REGISTER_START` 的 die、驱动日志及同期占用快照，在空闲卡上对照复测。同一时刻存在 VLLMWorker 说明有资源竞争的可能，但不能仅凭该错误码判定唯一原因；尤其仍需覆盖 die 1 注册路径。
+后续现场已在 8/8 卡空闲时复现 `HcommCcuKernelRegister rc=7`，并通过拆分注册轮次的独立探针缩小原因，见下一节。其他位置的 rc=7 仍需按具体接口和现场日志定位，不能统一归因于卡占用。
+
+### 注册：双卡通过，但四卡 / 八卡在第三个 peer kernel 返回 rc=7
+
+用户提供的 CANN 9.3.0 独立探针结果：同一 `RegisterStart..End` 内第 3 次注册失败，逐 kernel 各自 Start/End 则连续 10 次成功；八个 rank、两种本地 die 均观察到相同现象。这支持采用逐 kernel 注册，但不构成所有 CANN 版本/所有 kernel 的“每轮上限为 2”规格，也不能用一个资源快照排除所有内部配额或分配器限制。
+
+旧 EP8 的 `op_host/public_ccu.cc::RegisterKernel()` 每次封装完整的一组 Start/Register/End，`GetPeerPlanResources()` 将 peer 通道交给一个聚合 kernel；新后端则每 peer 一个 kernel，原先错误地将所有 peer 放进同一轮注册。因而 EP2 只注册 1 个，EP4 注册 3 个，EP8 注册 7 个，现场失败门槛与新代码完全对应。公开[注册调用顺序](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/commlib/commopdev/docs/en/api_ref/comm_opdev/control_plane_api/ccu_kernel_launch_execution/README.md)也采用 Start/Register/End 后再 Launch。
+
+修正保持一次初始化，只将 Start/End 移到 peer 循环内；不在每个 batch 重新注册。显式预约的 XN/CKE 仍共用，peer kernel 按现有调度依次执行，AIV 等 Done 后才覆盖下一份参数。所有注册轮次结束后重新检查各 kernel 的 task args 数及共享 XN/CKE 映射地址；这个检查不代替真实执行。失败后终止本次全部 rank，不在失败实例上重试或强行追加 End。
+
+在 `yuanwen_dsk` 加载实际 CANN 9.3.0 环境并重新编译，先用下述四卡测试跨过此前的第 3 个注册门槛（假设可见卡仍为物理卡 0–3）：
+
+```bash
+timeout --kill-after=10s 600s torchrun --standalone --nproc_per_node=4 test_distributed.py \
+  --group-size 4 --ranks-per-node 8 --dies 0,0,0,0 --iterations 6
+```
+
+再按第 5–7 节的八卡映射依次执行 EP8 基础、混合 dtype、helper 和 L1 测试。另增加基础协议长循环：
+
+```bash
+timeout --kill-after=10s 1200s torchrun --standalone --nproc_per_node=8 test_distributed.py \
+  --group-size 4 --ranks-per-node 8 --dies 0,0,0,0,1,1,1,1 --iterations 100
+```
+
+EP8 每个 rank 应出现 7 行不同 peer 的 `HEP_REGISTER_PEER_PASS`，再出现 `HEP_REGISTER_PASS kernels=7`（字段中还带 rank/die）与 `HEP_CREATE_PASS`。随后必须到数值 `HEP_DISTRIBUTED_PASS`：注册成功不能证明此前注册的 kernel 在后续 Start 之后仍可正确执行，也不能证明共享 XN/CKE 反复使用无误。若失败，保留 `HEP_REGISTER_PEER_FAILED` 中 rank/peer/die 与具体失败接口。
+
+EP32 使用相同逐 kernel 注册逻辑，每 rank 需要 31 个 kernel；“10 个独立探针注册成功”不能代替 31 个真实 kernel、完整通道资源及跨机传输验证。

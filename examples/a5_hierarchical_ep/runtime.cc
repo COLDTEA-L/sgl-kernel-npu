@@ -377,18 +377,43 @@ struct Runtime {
         CHECK(HcommCcuEventAlloc(instance,die,1,&gate));
         for(uint32_t i=0;i<hep::XnCount;++i) CHECK(HcommCcuVariableGetAddr(variables,i,&device.xn[i]));
         CHECK(HcommCcuEventGetAddr(gate,0,&device.gate));
-        CHECK(HcommCcuKernelRegisterStart(instance));
         for(uint32_t p=0;p<device.config.world;++p) if(p!=device.config.rank) {
             KernelConfig config{variables,gate,token,&peers[p]};
             const void* args[]={&config};
-            CHECK(HcommCcuKernelRegister(instance,die,"HierarchicalEpPeerV1",
-                reinterpret_cast<const void*>(Transfer),args,1,&peers[p].kernel));
+            // Match the existing EP8 backend: complete one registration round
+            // per kernel. Batching all peers fails in the reported CANN 9.3
+            // environment (third Register fails, separate rounds succeed).
+            // Keep the acquired XN/CKE handles shared: Exchange serializes peers.
+            std::printf("HEP_REGISTER_PEER_START rank=%u peer=%u die=%u\n",device.config.rank,p,die);
+            std::fflush(stdout);
+            try {
+                CHECK(HcommCcuKernelRegisterStart(instance));
+                CHECK(HcommCcuKernelRegister(instance,die,"HierarchicalEpPeerV1",
+                    reinterpret_cast<const void*>(Transfer),args,1,&peers[p].kernel));
+                CHECK(HcommCcuKernelRegisterEnd(instance));
+            } catch(const std::exception& error) {
+                std::fprintf(stderr,"HEP_REGISTER_PEER_FAILED rank=%u peer=%u die=%u error=%s\n",
+                             device.config.rank,p,die,error.what());
+                throw; // Do not retry or End a failed/aborted registration round.
+            }
+            std::printf("HEP_REGISTER_PEER_PASS rank=%u peer=%u die=%u\n",device.config.rank,p,die);
+            std::fflush(stdout);
         }
-        CHECK(HcommCcuKernelRegisterEnd(instance));
+        // Query every handle after ALL rounds, including the earliest kernels.
         for(auto& p:peers) if(p.kernel) {
             uint32_t count=0;CHECK(HcommCcuGetTaskArgsNum(p.kernel,&count));
             Require(count==0,"dynamic plan must come from XN");
         }
+        // A later Start must preserve the externally acquired resource mapping.
+        for(uint32_t i=0;i<hep::XnCount;++i) {
+            uint64_t address=0;CHECK(HcommCcuVariableGetAddr(variables,i,&address));
+            Require(address==device.xn[i],"XN mapping changed across registration rounds");
+        }
+        uint64_t gateAddress=0;CHECK(HcommCcuEventGetAddr(gate,0,&gateAddress));
+        Require(gateAddress==device.gate,"CKE mapping changed across registration rounds");
+        std::printf("HEP_REGISTER_PASS rank=%u kernels=%u die=%u shared_mapping_stable=1\n",
+                    device.config.rank,device.config.world-1,die);
+        std::fflush(stdout);
     }
     void Exchange(aclrtStream stream) {
         const auto c=device.config;
