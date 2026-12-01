@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -41,6 +42,7 @@ struct Peer { std::vector<ChannelHandle> channels; };
 struct KernelConfig {
     CcuVariableHandle variables;
     CcuEventHandle gate;
+    CcuVariableHandle traceVariables;
     uint64_t token, arena;
     hep::Config config;
     hep::Layout layout;
@@ -56,6 +58,17 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
     ccu::Event gate(k.gate);
     ccu::Variable epoch(k.variables,hep::Epoch),done(k.variables,hep::Done);
     ccu::Variable mode(k.variables,hep::CommandMode),errorStatus(k.variables,hep::ErrorStatus);
+    std::unique_ptr<ccu::Variable> traceProgress,traceEpoch;
+    if(k.traceVariables) {
+        traceProgress=std::make_unique<ccu::Variable>(k.traceVariables,0);
+        traceEpoch=std::make_unique<ccu::Variable>(k.traceVariables,1);
+    }
+    // Host builder emits debug instructions only when explicitly enabled.
+    auto mark=[&](uint32_t phase,uint32_t step,uint32_t peer=UINT32_MAX) {
+        if(traceProgress) *traceProgress=(uint64_t(phase)<<56)|(uint64_t(step)<<48)|peer;
+    };
+    auto sawEpoch=[&] {if(traceEpoch) *traceEpoch=epoch;};
+    mark(0,1);
     ccu::Variable command,failed,token,metaBytes;
     token=k.token; metaBytes=hep::CountPitch(c)*8ULL;
     ccu::LocalAddr metadataSource;
@@ -81,13 +94,17 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
     for(uint32_t phase=0;phase<2;++phase) {
         const uint32_t readyNotify=hep::channel::Ready,metaNotify=hep::channel::Metadata,
             addressNotify=hep::channel::AddressAndError,payloadNotify=hep::channel::Payload;
+        mark(phase,2);
         EMIT(ccu::EventWait(gate));
+        sawEpoch();mark(phase,3);
         command=mode; // stable snapshot: AIV can change mapped mode after Done
         CCU_IF(command != hep::PayloadOnly) {
             for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
                 EMIT(ccu::NotifyRecord(k.peers->at(p).channels[0],readyNotify));
-            for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
+            for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
+                mark(phase,4,p);
                 EMIT(ccu::NotifyWait(k.peers->at(p).channels[0],readyNotify));
+            }
             metadataSource.addr=k.arena+k.layout.control;metaBytes=64;
             CCU_IF(command == hep::FullCounts) {
                 metadataSource.addr=k.arena+k.layout.counts;metaBytes=hep::CountPitch(c)*8ULL;
@@ -99,18 +116,24 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
                     v.dst.addr=k.arenasAndTokens->at(2*p)+k.layout.matrix+uint64_t(c.rank)*hep::CountPitch(c)*8;
                 }
                 v.dst.token=k.arenasAndTokens->at(2*p+1);
+                mark(phase,5,p);
                 EMIT(ccu::Write(k.peers->at(p).channels[0],v.dst,metadataSource,metaBytes,v.directDone));
             }
             for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
+                mark(phase,6,p);
                 EMIT(ccu::EventWait(slots[p]->directDone));
                 EMIT(ccu::NotifyRecord(k.peers->at(p).channels[0],metaNotify));
             }
-            for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
+            for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
+                mark(phase,7,p);
                 EMIT(ccu::NotifyWait(k.peers->at(p).channels[0],metaNotify));
-            done=epoch;
-            EMIT(ccu::EventWait(gate));
+            }
+            mark(phase,8);done=epoch;
+            mark(phase,9);EMIT(ccu::EventWait(gate));
+            sawEpoch();mark(phase,10);
         }
         for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
+            mark(phase,11,p);
             EMIT(ccu::WriteVariableWithNotify(k.peers->at(p).channels[0],slots[p]->receive,0,addressNotify,hep::channel::AddressMask));
             EMIT(ccu::WriteVariableWithNotify(k.peers->at(p).channels[0],errorStatus,1,addressNotify,hep::channel::ErrorMask));
         }
@@ -124,6 +147,7 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
             else {
                 // One CKE, two distinct bits: addresses and errors may arrive
                 // in either order. Wait for BOTH, including on cached return.
+                mark(phase,12,p);
                 EMIT(ccu::NotifyWait(k.peers->at(p).channels[0],addressNotify,hep::channel::AddressAndErrorMask));
                 CCU_IF(slots[p]->remoteError != 0) {failed=slots[p]->remoteError;}
             }
@@ -135,6 +159,7 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
             v.dst.addr=v.remoteAddress; v.dst.token=k.arenasAndTokens->at(2*p+1);
             v.altSrc.addr=v.source; v.altSrc.addr+=v.direct; v.altSrc.token=token;
             v.altDst.addr=v.remoteAddress; v.altDst.addr+=v.direct; v.altDst.token=v.dst.token;
+            mark(phase,13,p);
             CCU_IF(v.direct != 0) { EMIT(ccu::Write(channels[0],v.dst,v.src,v.direct,v.directDone)); }
             for(uint64_t route=1;route<channels.size();++route) {
                 CCU_IF(v.path == route) { CCU_IF(v.relay != 0) {
@@ -144,13 +169,16 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
         }
         for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
             auto& v=*slots[p];
+            mark(phase,14,p);
             CCU_IF(v.direct != 0) { EMIT(ccu::EventWait(v.directDone)); }
             CCU_IF(v.relay != 0) { EMIT(ccu::EventWait(v.relayDone)); }
             EMIT(ccu::NotifyRecord(k.peers->at(p).channels[0],payloadNotify));
         }
-        for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
+        for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
+            mark(phase,15,p);
             EMIT(ccu::NotifyWait(k.peers->at(p).channels[0],payloadNotify));
-        errorStatus=failed;
+        }
+        mark(phase,16);errorStatus=failed;
         done=epoch;
     }
     return CcuResult::CCU_SUCCESS;
@@ -254,7 +282,7 @@ struct Runtime {
     hep::Device device{};
     HcclComm comm=nullptr, metadata=nullptr;
     CcuInsHandle instance=0;
-    CcuVariableHandle variables=0;
+    CcuVariableHandle variables=0,traceVariables=0;
     CcuEventHandle gate=0;
     ThreadHandle thread=0;
     aclrtStream routeStream=nullptr, spareStream=nullptr, setupStream=nullptr, callerStream=nullptr;
@@ -319,7 +347,8 @@ struct Runtime {
         l.cacheEpoch=take(8);
         l.control=take(64);l.controlMatrix=take(c.world*64ULL);
         l.tasks=take(c.capacity*4ULL);l.heads=take(c.capacity*4ULL);
-        l.tails=take(c.capacity*4ULL);l.next=take(c.capacity*4ULL);l.bytes=total;
+        l.tails=take(c.capacity*4ULL);l.next=take(c.capacity*4ULL);
+        l.waitTrace=take(sizeof(hep::WaitTrace));l.bytes=total;
         void* allocation=nullptr;
         aclrtMallocAttrValue module{}; module.moduleId=3;
         aclrtMallocAttribute attr{ACL_RT_MEM_ATTR_MODULE_ID,module};
@@ -466,7 +495,11 @@ struct Runtime {
         // Tokens and registered fixed metadata slots are setup-only host data.
         // No CPU exchange or HCCL collective is used inside Dispatch/Combine.
         auto addresses=GatherHost(std::vector<uint64_t>{device.arena,token});
-        KernelConfig config{variables,gate,token,device.arena,c,device.layout,&peers,&addresses};
+        if(device.debugWaitPolls) {
+            CHECK(HcommCcuVariableAlloc(instance,die,2,&traceVariables));
+            for(uint32_t i=0;i<2;++i) CHECK(HcommCcuVariableGetAddr(traceVariables,i,&device.traceXn[i]));
+        }
+        KernelConfig config{variables,gate,traceVariables,token,device.arena,c,device.layout,&peers,&addresses};
         const void* args[]={&config};
         CHECK(HcommCcuKernelRegisterStart(instance));
         CHECK(HcommCcuKernelRegister(instance,die,"HierarchicalEpBatchV2",
@@ -509,6 +542,15 @@ extern "C" int hep_create_v2(uint32_t rank,uint32_t world,uint32_t tokens,uint32
     Require(dispatchType<=hep::Fp8E4m3 && combineType<=hep::Bf16,"unsupported dispatch/combine dtype");
     auto runtime=std::make_unique<Runtime>(); auto& r=*runtime;
     r.device.config={rank,world,tokens,width,topk,capacity,maxPaths,world*world+2*world,dispatchType,combineType};
+    if(const char* value=std::getenv("HEP_DEBUG_WAIT_POLLS")) {
+        const std::string text=value;size_t used=0;
+        Require(!text.empty()&&text[0]!='-',"invalid HEP_DEBUG_WAIT_POLLS");
+        r.device.debugWaitPolls=std::stoull(text,&used);
+        Require(used==text.size()&&r.device.debugWaitPolls>0&&r.device.debugWaitPolls<=100000000,
+                "HEP_DEBUG_WAIT_POLLS must be 1..100000000; unset for normal execution");
+        std::printf("HEP_DEBUG_WAIT rank=%u polls=%llu diagnostics_only=1\n",rank,
+            static_cast<unsigned long long>(r.device.debugWaitPolls));std::fflush(stdout);
+    }
     CHECK(aclrtGetDevice(&r.deviceId));
     std::vector<uint32_t> group(groups,groups+world),node(nodes,nodes+world),die(dies,dies+world);
     for(uint32_t i=0;i<world;++i) Require(group[i]<world&&node[i]<world&&die[i]<=1,"invalid topology entry");
@@ -521,7 +563,7 @@ extern "C" int hep_create_v2(uint32_t rank,uint32_t world,uint32_t tokens,uint32
     uint64_t hash=1469598103934665603ULL;
     for(auto* v:{&group,&node,&die}) for(auto x:*v) {hash^=x;hash*=1099511628211ULL;}
     hash^=dispatchType;hash*=1099511628211ULL;hash^=combineType;hash*=1099511628211ULL;
-    std::vector<uint64_t> signature{world,tokens,width,topk,capacity,maxPaths,l1,hash};
+    std::vector<uint64_t> signature{world,tokens,width,topk,capacity,maxPaths,l1,hash,r.device.debugWaitPolls};
     auto signatures=r.GatherHost(signature);
     for(uint32_t p=0;p<world;++p) Require(std::equal(signature.begin(),signature.end(),signatures.begin()+p*signature.size()),"rank configuration mismatch");
     CHECK(aclrtCreateStream(&r.routeStream));
@@ -584,6 +626,23 @@ extern "C" int hep_synchronize(void* handle,uint64_t* status) {
     Require(handle&&status,"null synchronize argument");
     auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);
     if(r.callerStream) r.Sync(r.callerStream);
+    if(r.device.debugWaitPolls) {
+        CHECK(aclrtMemcpy(status,sizeof(hep::State),r.Pointer(r.device.layout.state),sizeof(hep::State),ACL_MEMCPY_DEVICE_TO_HOST));
+        if(status[0]==hep::DeviceTimeout) {
+            hep::WaitTrace t{};
+            CHECK(aclrtMemcpy(&t,sizeof(t),r.Pointer(r.device.layout.waitTrace),sizeof(t),ACL_MEMCPY_DEVICE_TO_HOST));
+            std::fprintf(stderr,"HEP_WAIT_TRACE rank=%u aiv_phase=%llu expected=%llu done=%llu command=%llu ccu_phase=%llu ccu_step=%llu peer=%u seen_epoch=%llu polls=%llu\n",
+                r.device.config.rank,static_cast<unsigned long long>(t.phase),static_cast<unsigned long long>(t.expected),
+                static_cast<unsigned long long>(t.done),static_cast<unsigned long long>(t.command),
+                static_cast<unsigned long long>(t.progress>>56),static_cast<unsigned long long>((t.progress>>48)&255),
+                uint32_t(t.progress),static_cast<unsigned long long>(t.seenEpoch),static_cast<unsigned long long>(t.polls));
+            std::fflush(stderr);
+            // CCU may still be blocked. Do not hide this snapshot behind its
+            // stream synchronization. Terminate the diagnostic processes;
+            // do not close/reuse this communicator after a bounded-poll timeout.
+            throw std::runtime_error("diagnostic AIV wait expired; see HEP_WAIT_TRACE and terminate processes (not a measured hardware timeout)");
+        }
+    }
     r.Sync(r.routeStream);
     CHECK(aclrtMemcpy(status,sizeof(hep::State),r.Pointer(r.device.layout.state),sizeof(hep::State),ACL_MEMCPY_DEVICE_TO_HOST));
     Require(status[0]==0,"device reported routing/capacity/timeout error; inspect status[0]");

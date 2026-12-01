@@ -65,6 +65,7 @@ def main():
     p.add_argument("--iterations", type=int, default=6)
     p.add_argument("--dispatch-aiv", type=int, choices=(1, 2, 4, 8, 16), default=1)
     p.add_argument("--combine-aiv", type=int, choices=(1, 2, 4, 8, 16), default=1)
+    p.add_argument("--trace-progress", action="store_true", help="print host stage boundaries; no timing claims")
     p.add_argument("--no-reuse-counts", action="store_true", help="re-exchange Combine counts for a matched baseline")
     add_die_arguments(p)
     p.add_argument("--enable-l1", action="store_true")
@@ -108,6 +109,9 @@ def main():
     print("HEP_DTYPE_PROFILE", json.dumps(dict(rank=rank, dispatch=args.dispatch_dtype,
           combine=args.combine_dtype, record_bytes=ep.record_bytes())), flush=True)
     background = torch.tensor([args.background_bytes]*2, dtype=torch.int64, device="npu")
+    def progress(epoch, stage):
+        if args.trace_progress:
+            print("HEP_HOST_PROGRESS", json.dumps(dict(rank=rank, epoch=epoch, stage=stage)), flush=True)
     relay_total = [0, 0]
     if args.inject:
         data = list(fixture(rank, world, args.tokens, args.width, args.topk, 0, "spread"))
@@ -158,10 +162,13 @@ def main():
         dist.all_gather_object(inventories, (payload_cpu, scales_cpu, routes, experts))
         input_scale = source_scale if args.prequantized else None
         actual_input = baseline if args.prequantized else input_npu
+        progress(epoch, "dispatch_enter")
         received, ids, count, received_scale = ep.dispatch_with_scales(
             actual_input, routes.npu(), experts.npu(), weights.npu(),
             l1_background=background, dynamic_scale=input_scale)
+        progress(epoch, "dispatch_enqueued")
         dispatch_status = ep.synchronize()
+        progress(epoch, "dispatch_complete")
         dispatch_plan = ep.debug_plan()
         dispatch_metrics = ep.execution_metrics()
         assert dispatch_metrics["plan_calls"] == (0 if args.direct_only else 1)
@@ -183,8 +190,11 @@ def main():
         assert actual == sorted(expected), "payload/scale byte mismatch or expert multiplicity mismatch"
         values = dequantize(received, received_scale, args.width)
         y = (values*(ids.float()[:, None]+1)+rank*.25).to(combine_dtype)
+        progress(epoch, "combine_enter")
         output = ep.combine(y, l1_background=background)
+        progress(epoch, "combine_enqueued")
         status = ep.synchronize()
+        progress(epoch, "combine_complete")
         combine_metrics = ep.execution_metrics()
         combine_plan = ep.debug_plan()
         assert combine_metrics["plan_calls"] == (0 if args.direct_only else 1)

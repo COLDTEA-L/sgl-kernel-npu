@@ -84,3 +84,9 @@ Python 构造参数：`dispatch_aiv=1, combine_aiv=1, reuse_counts=True`。两�
 [HcclChannelAcquire 官方说明](https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/900/programug/commopdev/hcclopdevapi_07_0054.html)指出 CCU 的通知数量不能由外部配置；该旧版文档的默认数量也不能替代现场可访问索引。[官方 CCU 示例](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/commlib/commopdev/docs/en/comm_op_dev_guide/ccu_comm_op_dev/algo_exec.md)展示了多个变量共享一个 CKE、使用不同 bit，并等待组合 mask 的用法。本版据此压回四槽，保留完整错误控制，不试探增大 notifyNum。
 
 注册成功后应打印 `notify_slots_used=4 address_error_mask=3`；它表示程序使用的槽数和等待掩码，不宣称测得 SDK 实际分配数。现场仍需重新验证注册、双卡/EP8 数值、计数复用开关、错误传播及多轮槽位复用。
+
+## 流同步超时诊断
+
+注册通过并不证明运行时握手通过。`17573cc` 的现场反馈是双卡/EP8 BF16 流同步超时，尚未确认根因。“PayloadOnly 没有 Signal”的解释遗漏了 Exchange 末尾无条件发布 payload gate；该模式的一次 Signal 对应 CCU 阶段入口的一次 Wait。0 条 HEP_ITER_PASS 只说明没有完整迭代通过，不能区分 Dispatch 与 Combine。
+
+新增 `--trace-progress` 主机边界日志，以及可选 `HEP_DEBUG_WAIT_POLLS` 的 AIV 有界等待和 CCU 阶段快照。诊断默认关闭；不改正常协议的 gate 数、epoch 数或下发次数。诊断超时后必须结束进程，不复用句柄。运行方法和字段解释见 [FUSED_VALIDATION 第 2b 步](FUSED_VALIDATION.md#2b-已注册但流同步超时先定位不能按-pass-行数猜阶段)。当前是定位版本，不宣称修复了现场超时。

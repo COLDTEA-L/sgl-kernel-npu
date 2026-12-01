@@ -1,3 +1,11 @@
+# 流同步超时定位版本（2026-12-01）
+
+现场报告 `17573cc` 已通过 CCU 注册，双卡/EP8 BF16 在同步时返回 507046。现有反馈没有足够证据锁定运行阶段。源码核对表明 PayloadOnly 仍在 Exchange 末尾发一次 gate，CCU 对应只等一次；不能按“缺少 Signal”直接修改协议。
+
+本轮增加可选主机阶段日志及有界 AIV 等待快照；启用时 CCU 额外记录阶段/peer 和收到的 epoch。正常执行的 gate/epoch 次数保持不变。只有拿到现场所有 rank 的 traceback、HEP_HOST_PROGRESS 与 HEP_WAIT_TRACE 才能继续缩小原因；当前不宣称修复死锁。诊断方法见 FUSED_VALIDATION 第 2b 步。
+
+无卡 cam_lyw_92 / CANN 9.2 已完成完整 build.sh：CPU、并行/计数/通知模型、BF16 oracle、AIV 与 Host 编译、ABI 加载全部通过；日志 `/home/liuyuanwen/profiling/hep-fused-build/build_wait_trace.log`。Python 和文档 Shell 语法检查通过。未在 NPU 上执行诊断路径；必须在 yuanwen_dsk / CANN 9.3.0 重编译，不能据此宣称快照一定可取或超时已修复。
+
 # 四通知槽兼容性修复验证（2026-12-01）
 
 现场报告 `354aeb3` 在 CANN 9.3.0 的四个用例中注册失败：`GetLocCkeByIndex index[4] size[4]`，随后 `HcommCcuKernelRegister rc=1`。这属于用户提供的硬件证据；本机没有 NPU，未独立复现。

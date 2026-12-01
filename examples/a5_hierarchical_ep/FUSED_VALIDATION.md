@@ -87,6 +87,67 @@ done
 
 要求每份正常日志有 800 条 `HEP_ITER_PASS`，sequence 最终为 700（on）/800（off）；错误注入打印 `HEP_EXPECTED_ERROR_PASS combine_background`，所有 rank 一致报错且正常退出，不出现 timeout。该用例在有效 Dispatch 后只给 rank 0 非法预算，用于确认错误控制仍然保留。槽 2 的地址/error 使用不同 bit 并一次等待 mask=3，不能只改 notifyNum，也不能删除错误等待。第 3a 步继续覆盖其他错误及核数，性能扫描必须等功能通过后执行。
 
+### 2b. 已注册但流同步超时：先定位，不能按 PASS 行数猜阶段
+
+`HEP_ITER_PASS` 在 Dispatch、Combine 和参考校验全部完成后才打印。0 条 PASS 不能证明首次 Dispatch 卡住。保留完整 traceback，并使用 `--trace-progress` 打印每 rank 的 `dispatch_enter/enqueued/complete`、`combine_enter/enqueued/complete`。
+
+源码的 gate 对应关系如下；不要在 PayloadOnly 分支额外补 Signal：
+
+| 模式 | AIV 发 gate | CCU 等 gate |
+|---|---|---|
+| FullCounts / ControlOnly | metadata 前一次；发布 payload 命令后再一次 | 阶段入口一次；metadata Done 后再一次 |
+| PayloadOnly | 跳过 metadata；发布 payload 命令后一次 | 阶段入口一次；跳过 metadata 内的第二次等待 |
+
+先在双卡 BF16、1/1 核、单轮、不启用可选路径的情况下运行，使用相同源码分别测默认复用和 `--no-reuse-counts`。下面命令可能按预期失败，单独保存日志与退出码，不与性能脚本混跑：
+
+```bash
+mkdir -p logs/wait_trace
+set +e
+set -o pipefail
+env -u HEP_DEBUG_WAIT_POLLS timeout --kill-after=10s 90s \
+  torchrun --standalone --nproc_per_node=2 test_distributed.py \
+  --group-size 2 --dies 0,0 --dispatch-dtype bf16 --combine-dtype bf16 \
+  --dispatch-aiv 1 --combine-aiv 1 --iterations 1 --direct-only --trace-progress \
+  2>&1 | tee logs/wait_trace/normal_reuse_on.log
+status=${PIPESTATUS[0]}; echo "normal_reuse_on exit=$status"
+```
+
+复制该命令追加 `--no-reuse-counts`，日志改为 `normal_reuse_off.log`。如果都是 Dispatch 后第一次同步失败，问题尚未进入 Combine，不能归因于缓存返回阶段。
+
+进一步启用有界等待与 CCU 进度快照：
+
+```bash
+HEP_DEBUG_WAIT_POLLS=100000 timeout --kill-after=10s 90s \
+  torchrun --standalone --nproc_per_node=2 test_distributed.py \
+  --group-size 2 --dies 0,0 --dispatch-dtype bf16 --combine-dtype bf16 \
+  --dispatch-aiv 1 --combine-aiv 1 --iterations 1 --direct-only --trace-progress \
+  2>&1 | tee logs/wait_trace/debug_reuse_on.log
+status=${PIPESTATUS[0]}; echo "debug_reuse_on exit=$status"
+```
+
+同样追加 `--no-reuse-counts` 跑独立进程，保存 `debug_reuse_off.log`。所有 rank 必须设置相同的 HEP_DEBUG_WAIT_POLLS；初始化会校验。该值是轮询次数，不是时间，过小可能截断正常运行。若得到快照，再用 1000000 次复核是否持续停在同一点；不要把人为轮询耗尽当作已证明的硬件死锁。
+
+诊断模式仅在注册时额外加入 CCU 进度写入，并使用两个独立的 debug XN。AIV 等待耗尽后保存快照并退出，Host 优先读取快照，避免先等待已阻塞的 CCU stream。预期输出 `HEP_WAIT_TRACE`，字段含：
+
+- `aiv_phase`：0 首副本、1 展开、2 汇集、3 返回；`command`：0 FullCounts、1 ControlOnly、2 PayloadOnly。
+- `expected` / `done`：AIV 正等待的 epoch / 观察到的 Done；`seen_epoch`：CCU 最近收到 gate 后读到的 epoch。
+- `ccu_phase`：该算子内的第 0/1 阶段；`ccu_step` 见下表；`peer=4294967295` 表示非 peer 专属步骤。
+
+| ccu_step | 最近发出的进度标记 |
+|---|---|
+| 0 | 尚无有效 CCU 标记，不能单凭此值区分未调度与不可见 |
+| 1 / 2 / 3 | 程序开始 / 等阶段首 gate / 首 gate 已收到 |
+| 4 | 等 peer ready |
+| 5 / 6 / 7 | 发 metadata Write / 等本地 Write 完成 / 等 peer metadata 完成 |
+| 8 / 9 / 10 | 发布 metadata Done / 等 payload gate / payload gate 已收到 |
+| 11 / 12 | 发地址和错误变量 / 等 peer 的组合 mask=3 |
+| 13 / 14 / 15 | 发 payload / 等本地 payload 完成 / 等 peer payload 完成 |
+| 16 | 即将发布本阶段 payload Done |
+
+快照是诊断采样，并非原子执行轨迹；应合并所有 rank 的阶段、peer 和多次复测判断。若仍只有 507046、没有 `HEP_WAIT_TRACE`，保留完整日志，不声称定位完成：可能尚未进入 Await、AIV 无法退出、读取诊断失败或预算仍过长。
+
+发生诊断超时后不调用 close、不继续复用 communicator；结束该组进程后再启动下一例，外层 timeout 负责兜底。这不是错误恢复机制。诊断改变时序，**性能测试必须 unset HEP_DEBUG_WAIT_POLLS 并关闭 --trace-progress**。双卡定位后再扩到八卡，按实际 dies 重复；功能通过后再继续第 2a/3a 步。
+
 ## 3. 目标 dtype 完整功能与 100 轮复用
 
 ```bash

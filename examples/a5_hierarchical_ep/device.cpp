@@ -37,13 +37,25 @@ __aicore__ inline void Signal(hep::Device d, uint64_t epoch) {
     Flush(d.gate);
 }
 __aicore__ inline bool Await(hep::Device d, uint64_t epoch) {
-    for (uint64_t i=0; i<100000000; ++i) {
+    const uint64_t limit=d.debugWaitPolls?d.debugWaitPolls:100000000;
+    for (uint64_t i=0; i<limit; ++i) {
         Flush(d.xn[hep::Done]);
         if (*reinterpret_cast<volatile __gm__ uint64_t*>(d.xn[hep::Done]) == epoch) {
             Flush(d.arena);
             GetMemory(d).state->sequence=epoch;
             return true;
         }
+    }
+    if(d.debugWaitPolls) {
+        // Snapshot while AIV is still running; do not launch a diagnostic kernel
+        // behind the blocked CCU. Progress/epoch are separate debug-only XNs.
+        Flush(d.arena);
+        hep::WaitTrace trace{GetMemory(d).state->phase,epoch,
+            *reinterpret_cast<volatile __gm__ uint64_t*>(d.xn[hep::Done]),
+            *reinterpret_cast<volatile __gm__ uint64_t*>(d.xn[hep::CommandMode]),
+            *reinterpret_cast<volatile __gm__ uint64_t*>(d.traceXn[0]),
+            *reinterpret_cast<volatile __gm__ uint64_t*>(d.traceXn[1]),limit};
+        hep::Store(reinterpret_cast<__gm__ hep::WaitTrace*>(d.arena+d.layout.waitTrace),trace);
     }
     GetMemory(d).state->error=hep::DeviceTimeout;
     Flush(d.arena);
@@ -56,6 +68,7 @@ __global__ __aicore__ void InitKernel(hep::Device d) {
     for (uint32_t i=0;i<hep::XnCount;++i) WriteSlot(d.xn[i],0);
     auto* addresses=reinterpret_cast<__gm__ uint64_t*>(d.arena+d.layout.xnMap);
     for (uint32_t i=0;i<d.config.world*hep::PeerFields;++i) WriteSlot(addresses[i],0);
+    if(d.debugWaitPolls) for(uint32_t i=0;i<2;++i) WriteSlot(d.traceXn[i],0);
     Flush(d.arena);
 }
 extern "C" void hep_init_launch(void* stream, hep::Device d) { InitKernel<<<1,nullptr,stream>>>(d); }
@@ -141,6 +154,8 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
         WriteSlot(addresses[base+hep::PathIndex],choice.path);
     }
     WriteSlot(d.xn[hep::ErrorStatus],m.state->error);
+    // Always signal payload, including the metadata-free cached return.
+    // This is its ONLY gate; FullCounts/ControlOnly have one earlier gate too.
     WriteSlot(d.xn[hep::CommandMode],hep::PayloadOnly);
     Signal(d,++epoch);
     if(!Await(d,epoch)) return false;
