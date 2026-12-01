@@ -54,13 +54,14 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
     const auto c=k.config;
     ccu::Event gate(k.gate);
     ccu::Variable epoch(k.variables,hep::Epoch),done(k.variables,hep::Done);
-    ccu::Variable token,metaBytes;
+    ccu::Variable mode(k.variables,hep::CommandMode),errorStatus(k.variables,hep::ErrorStatus);
+    ccu::Variable command,failed,token,metaBytes;
     token=k.token; metaBytes=hep::CountPitch(c)*8ULL;
     ccu::LocalAddr metadataSource;
     metadataSource.addr=k.arena+k.layout.counts; metadataSource.token=token;
     struct Slot {
         ccu::Variable source,receive,direct,relay,path;
-        ccu::Variable remoteAddress;
+        ccu::Variable remoteAddress,remoteError;
         ccu::LocalAddr src,altSrc;
         ccu::RemoteAddr dst,altDst;
         ccu::Event directDone,relayDone;
@@ -70,43 +71,63 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
             direct(variables,hep::PeerSlot(peer,hep::DirectBytes)),
             relay(variables,hep::PeerSlot(peer,hep::RelayBytes)),
             path(variables,hep::PeerSlot(peer,hep::PathIndex)),
-            remoteAddress(ccu::GetResByChannel<ccu::Variable>(channel,0)) {}
+            remoteAddress(ccu::GetResByChannel<ccu::Variable>(channel,0)),
+            remoteError(ccu::GetResByChannel<ccu::Variable>(channel,1)) {}
     };
     std::vector<std::unique_ptr<Slot>> slots(c.world);
     for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
         slots[p]=std::make_unique<Slot>(k.variables,p,k.peers->at(p).channels.at(0));
     for(uint32_t phase=0;phase<2;++phase) {
-        const uint32_t readyNotify=0, metaNotify=1, addressNotify=2, payloadNotify=3;
+        const uint32_t readyNotify=0,metaNotify=1,addressNotify=2,payloadNotify=3,errorNotify=4;
         EMIT(ccu::EventWait(gate));
-        // All AIVs must finish/flush their local matrix row before incoming
-        // metadata writes: adjacent rows can share an HBM cache line.
-        for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
-            EMIT(ccu::NotifyRecord(k.peers->at(p).channels[0],readyNotify));
-        for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
-            EMIT(ccu::NotifyWait(k.peers->at(p).channels[0],readyNotify));
-        // Different IDs separate readiness, metadata, addresses and payload.
-        // The reciprocal payload handshake completes the cycle before IDs are
-        // reused in the next phase. The metadata write event is consumed here
-        // and reused later for the direct payload (no concurrent reuse).
-        for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
-            auto& v=*slots[p];
-            v.dst.addr=k.arenasAndTokens->at(2*p)+k.layout.matrix+uint64_t(c.rank)*hep::CountPitch(c)*8;
-            v.dst.token=k.arenasAndTokens->at(2*p+1);
-            EMIT(ccu::Write(k.peers->at(p).channels[0],v.dst,metadataSource,metaBytes,v.directDone));
+        command=mode; // stable snapshot: AIV can change mapped mode after Done
+        CCU_IF(command != hep::PayloadOnly) {
+            for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
+                EMIT(ccu::NotifyRecord(k.peers->at(p).channels[0],readyNotify));
+            for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
+                EMIT(ccu::NotifyWait(k.peers->at(p).channels[0],readyNotify));
+            metadataSource.addr=k.arena+k.layout.control;metaBytes=64;
+            CCU_IF(command == hep::FullCounts) {
+                metadataSource.addr=k.arena+k.layout.counts;metaBytes=hep::CountPitch(c)*8ULL;
+            }
+            for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
+                auto& v=*slots[p];
+                v.dst.addr=k.arenasAndTokens->at(2*p)+k.layout.controlMatrix+uint64_t(c.rank)*64;
+                CCU_IF(command == hep::FullCounts) {
+                    v.dst.addr=k.arenasAndTokens->at(2*p)+k.layout.matrix+uint64_t(c.rank)*hep::CountPitch(c)*8;
+                }
+                v.dst.token=k.arenasAndTokens->at(2*p+1);
+                EMIT(ccu::Write(k.peers->at(p).channels[0],v.dst,metadataSource,metaBytes,v.directDone));
+            }
+            for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
+                EMIT(ccu::EventWait(slots[p]->directDone));
+                EMIT(ccu::NotifyRecord(k.peers->at(p).channels[0],metaNotify));
+            }
+            for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
+                EMIT(ccu::NotifyWait(k.peers->at(p).channels[0],metaNotify));
+            done=epoch;
+            EMIT(ccu::EventWait(gate));
         }
         for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
-            EMIT(ccu::EventWait(slots[p]->directDone));
-            EMIT(ccu::NotifyRecord(k.peers->at(p).channels[0],metaNotify));
-        }
-        for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
-            EMIT(ccu::NotifyWait(k.peers->at(p).channels[0],metaNotify));
-        done=epoch;
-        EMIT(ccu::EventWait(gate)); // AIV validated offsets and published all peer commands
-        for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
             EMIT(ccu::WriteVariableWithNotify(k.peers->at(p).channels[0],slots[p]->receive,0,addressNotify));
+            EMIT(ccu::WriteVariableWithNotify(k.peers->at(p).channels[0],errorStatus,1,errorNotify));
+        }
+        // Error control piggybacks on the address handshake, including in the
+        // cached Combine return (which has no standalone metadata round).
+        // Visit ALL ranks including self in rank order: every rank chooses the
+        // same last nonzero status without requiring unsupported compare ops.
+        failed=0;
+        for(uint32_t p=0;p<c.world;++p) {
+            if(p==c.rank) { CCU_IF(errorStatus != 0) {failed=errorStatus;} }
+            else {
+                EMIT(ccu::NotifyWait(k.peers->at(p).channels[0],addressNotify));
+                EMIT(ccu::NotifyWait(k.peers->at(p).channels[0],errorNotify));
+                CCU_IF(slots[p]->remoteError != 0) {failed=slots[p]->remoteError;}
+            }
+        }
         for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
             auto& v=*slots[p]; const auto& channels=k.peers->at(p).channels;
-            EMIT(ccu::NotifyWait(channels[0],addressNotify));
+            CCU_IF(failed != 0) {v.direct=0;v.relay=0;}
             v.src.addr=v.source; v.src.token=token;
             v.dst.addr=v.remoteAddress; v.dst.token=k.arenasAndTokens->at(2*p+1);
             v.altSrc.addr=v.source; v.altSrc.addr+=v.direct; v.altSrc.token=token;
@@ -126,6 +147,7 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
         }
         for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
             EMIT(ccu::NotifyWait(k.peers->at(p).channels[0],payloadNotify));
+        errorStatus=failed;
         done=epoch;
     }
     return CcuResult::CCU_SUCCESS;
@@ -289,7 +311,12 @@ struct Runtime {
         l.nodes=take(c.world*4ULL);
         l.xnMap=take(c.world*hep::PeerFields*8ULL);
         l.lastChoices=take(c.world*sizeof(hep::Choice));
-        l.metrics=take(sizeof(hep::Metrics)); l.bytes=total;
+        l.metrics=take(sizeof(hep::Metrics));
+        l.countCache=take(2ULL*c.world*hep::CountPitch(c)*8);
+        l.cacheEpoch=take(8);
+        l.control=take(64);l.controlMatrix=take(c.world*64ULL);
+        l.tasks=take(c.capacity*4ULL);l.heads=take(c.capacity*4ULL);
+        l.tails=take(c.capacity*4ULL);l.next=take(c.capacity*4ULL);l.bytes=total;
         void* allocation=nullptr;
         aclrtMallocAttrValue module{}; module.moduleId=3;
         aclrtMallocAttribute attr{ACL_RT_MEM_ATTR_MODULE_ID,module};
@@ -391,7 +418,7 @@ struct Runtime {
                 std::copy(endpoint.dstEndpointDesc.commAddr.eid,endpoint.dstEndpointDesc.commAddr.eid+16,binding.begin()+16);
                 HcclChannelDesc desc{};
                 CHECK(HcclChannelDescInit(&desc,1));
-                desc.remoteRank=peer;desc.notifyNum=p==0?4:0;
+                desc.remoteRank=peer;desc.notifyNum=p==0?5:0;
                 desc.channelProtocol=candidates[p].first.link.linkAttr.linkProtocol;
                 desc.localEndpoint=candidates[p].first.link.srcEndpointDesc;
                 desc.remoteEndpoint=candidates[p].first.link.dstEndpointDesc;
@@ -448,7 +475,7 @@ struct Runtime {
         }
         std::printf("HEP_REGISTER_PASS rank=%u kernels=1 die=%u shared_mapping_stable=1 command_variables=%u\n",
             c.rank,die,variablesCount);
-        std::printf("HEP_EXECUTION_PROFILE rank=%u mode=fused aiv_launches=1 ccu_launches=1 runtime_hccl_calls=0 planning_stages=1 metadata_rounds=2\n",c.rank);
+        std::printf("HEP_EXECUTION_PROFILE rank=%u mode=fused aiv_launches=1 ccu_launches=1 runtime_hccl_calls=0 planning_stages=1 configurable_aiv=1 count_reuse_available=1\n",c.rank);
         std::fflush(stdout);
     }
     void Bind(void* stream) {
@@ -539,10 +566,11 @@ extern "C" int hep_combine(void* handle,void* stream,const void* output,const vo
     Require(r.dispatched,"combine requires this runtime's current dispatch");
     const hep::CombineArgs args{reinterpret_cast<uint64_t>(output),reinterpret_cast<uint64_t>(background),
         reinterpret_cast<uint64_t>(combined),weighted};
-    Require(r.sequence<=UINT64_MAX-4,"sequence exhausted; recreate runtime");
+    const uint64_t steps=r.device.reuseCounts?3:4;
+    Require(r.sequence<=UINT64_MAX-steps,"sequence exhausted; recreate runtime");
     CHECK(HcommCcuKernelLaunch(r.thread,r.batchKernel,nullptr,0));
     hep_combine_fused_launch(stream,r.device,args,r.sequence);
-    r.sequence+=4;
+    r.sequence+=steps;
     r.dispatched=false;
     API_END
 }
@@ -622,6 +650,37 @@ extern "C" int hep_set_direct_only(void* handle,uint32_t value) {
     API_END
 }
 extern "C" int hep_execution_metrics(void* handle,uint64_t* output) {
+    API_BEGIN
+    Require(handle&&output,"null metrics argument");
+    auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);
+    if(r.callerStream) r.Sync(r.callerStream);
+    r.Sync(r.routeStream);
+    CHECK(aclrtMemcpy(output,12*8,r.Pointer(r.device.layout.metrics),
+        12*8,ACL_MEMCPY_DEVICE_TO_HOST));
+    API_END
+}
+
+extern "C" int hep_configure(void* handle,uint32_t dispatchCores,uint32_t combineCores,uint32_t reuseCounts) {
+    API_BEGIN
+    Require(handle,"null configure handle");
+    auto valid=[](uint32_t v){return v==1||v==2||v==4||v==8||v==16;};
+    Require(valid(dispatchCores)&&valid(combineCores)&&reuseCounts<=1,"AIV tiers must be 1/2/4/8/16; reuse_counts must be 0/1");
+    auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);
+    Require(r.sequence==0,"configure before first Dispatch");
+    int64_t available=0;
+    CHECK(aclrtGetDeviceInfo(uint32_t(r.deviceId),ACL_DEV_ATTR_VECTOR_CORE_NUM,&available));
+    Require(available>=std::max(dispatchCores,combineCores),"AIV tier exceeds available resident vector cores");
+    const std::vector<uint64_t> local{dispatchCores,combineCores,reuseCounts};
+    auto all=r.GatherHost(local);
+    for(uint32_t p=0;p<r.device.config.world;++p)
+        Require(std::equal(local.begin(),local.end(),all.begin()+p*local.size()),"rank execution options mismatch");
+    r.device.dispatchCores=dispatchCores;r.device.combineCores=combineCores;r.device.reuseCounts=reuseCounts;
+    std::printf("HEP_OPTIONS rank=%u dispatch_aiv=%u combine_aiv=%u reuse_counts=%u available_aiv=%ld\n",
+        r.device.config.rank,dispatchCores,combineCores,reuseCounts,available);
+    std::fflush(stdout);
+    API_END
+}
+extern "C" int hep_execution_metrics_v2(void* handle,uint64_t* output) {
     API_BEGIN
     Require(handle&&output,"null metrics argument");
     auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);

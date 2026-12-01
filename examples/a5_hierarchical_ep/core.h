@@ -11,7 +11,7 @@ namespace hep {
 enum Error : uint64_t { Ok, BadRoute, Capacity, BadRecord, DeviceTimeout };
 enum Stage : uint32_t { DispatchPrimary, DispatchExpand, CombinePrimary, CombineReturn };
 enum Field : uint32_t { SourceAddress, ReceiveAddress, DirectBytes, RelayBytes, PathIndex,
-    Epoch, Done, XnCount };
+    Epoch, Done, CommandMode, ErrorStatus, XnCount };
 // Five independent command variables per peer; epoch/done are per operator phase.
 constexpr uint32_t PeerFields = 5;
 HEP_FN uint32_t PeerSlot(uint32_t peer, uint32_t field) { return XnCount + peer * PeerFields + field; }
@@ -21,7 +21,9 @@ HEP_FN bool NeedsMultipath(uint64_t stage) {
 struct Metrics {
     uint64_t planCalls, metadataRounds, payloadRounds, planPhase;
     uint64_t relayBytes[4], relayFlows[4];
+    uint64_t countRounds, controlRounds, cachedPhases, metadataSentBytes, aivBlocks;
 };
+enum Command : uint64_t { FullCounts, ControlOnly, PayloadOnly };
 enum DType : uint32_t { Fp32 = 0, Bf16 = 1, Fp8E4m3 = 2 };
 struct Config {
     uint32_t rank, world, tokens, width, topk, capacity, maxPaths, resources;

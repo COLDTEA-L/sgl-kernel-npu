@@ -1,6 +1,6 @@
 # A5 分层多路径 EP：融合 Dispatch / Combine
 
-本目录提供两个独立算子入口 `dispatch`、`combine`。每个入口调用 **1 个融合 AIV kernel + 1 个聚合 CCU kernel**；Host 不再逐 peer 提交，不再在运行阶段调用 HCCL AllGather。CCU 在一次执行内完成两轮计数交换和两轮批量 payload 传输。HCCL 仍用于初始化 communicator、目录和固定地址交换。
+本目录提供两个独立算子入口 `dispatch`、`combine`。每个入口调用 **1 个融合 AIV kernel + 1 个聚合 CCU kernel**；Host 不再逐 peer 提交，不再在运行阶段调用 HCCL AllGather。Dispatch 的 CCU 执行两轮计数交换和两轮 payload 传输；Combine 默认复用 Dispatch 计数，只保留一轮紧凑控制交换和两轮 payload 传输。HCCL 仍用于初始化 communicator、目录和固定地址交换。
 
 目标 dtype 是 **MXFP8 E4M3FN + E8M0 scale 的 Dispatch / BF16 Combine**，另覆盖 BF16/BF16。FP32 C/Python 接口保留，但不作为默认硬件验收项目。CANN **9.3.0 / yuanwen_dsk** 是上机验证环境；构建脚本没有 9.2.0 版本锁。必须用运行容器自身的头文件和库原地重编译。
 
@@ -15,8 +15,8 @@ Dispatch 专用 AIV：
   Expand 到专家输入位置 → 返回
 
 Combine 专用 AIV：
-  PackCombine → [CCU 计数交换 → 节点内多路径 planning → CCU 汇集]
-  PackReturn  → [CCU 计数交换 → 仅偏移/容量检查 → CCU 跨节点返回]
+  PackCombine → [复用 Dispatch 阶段 2 计数的转置 → CCU 交换新预算/错误 → 多路径 planning → CCU 汇集]
+  PackReturn  → [复用 Dispatch 阶段 1 计数的转置 → 偏移/容量检查 → CCU 地址/错误握手 → 跨节点返回]
   Finish 最终归并 → 返回
 ```
 
@@ -26,12 +26,12 @@ Combine 专用 AIV：
 
 ## AIV / CCU 协议
 
-- 计数行和 CCU metadata 传输按 64B 对齐，padding 清零。初始化时注册 arena，交换每 rank 的 arena 地址与 token；为每 peer 预约 5 个 XN（源地址、接收地址、直连字节数、alternate 字节数、路径索引），另有公共 epoch/done 和 CKE gate。
-- 每阶段 AIV 写本地计数行、发布 epoch 和 gate；CCU 先互换 ready，保证各 AIV 已 flush 本地行，避免矩阵相邻行共享 cache line 导致覆盖，再批量写远端矩阵行，等待发送和接收完成，写 Done。
+- 计数行和 CCU metadata 传输按 64B 对齐，padding 清零。初始化时注册 arena，交换每 rank 的 arena 地址与 token；为每 peer 预约 5 个 XN（源地址、接收地址、直连字节数、alternate 字节数、路径索引），另有公共 epoch/done、命令模式、错误状态和 CKE gate。
+- 需要 metadata 的阶段，AIV 写本地计数行或 64B 控制行、发布 epoch 和 gate；CCU 先互换 ready，保证各 AIV 已 flush 本地行，避免矩阵相邻行共享 cache line 导致覆盖，再批量写远端矩阵行，等待发送和接收完成，写 Done。
 - AIV 读到 Done 后计算偏移/容量；需要多路径的阶段才搜索候选。一次性发布全部 peer 命令并再次通知 CCU。
-- CCU 互换接收地址，发起各 peer 的 direct/alternate Write，再等待完成；发送并等待全部 peer 的 payload completion，才写 Done。
-- 每个控制通道使用独立的 ready / metadata / address / payload 通知槽。阶段结束的双向握手完成后复用这些槽。仅基础通道分配通知资源，alternate 通道只搬数据；metadata 和 direct 的本地完成事件顺序复用。
-- 每个算子消耗 4 个严格递增 epoch，Dispatch+Combine 一轮共 8 个。payload 为零的 rank 仍参与控制协议。超时后不能继续复用该 communicator，需要结束这一组进程重新启动。
+- CCU 互换接收地址与错误状态，确认所有 rank 无错误后，发起各 peer 的 direct/alternate Write，再等待完成；发送并等待全部 peer 的 payload completion，才写 Done。
+- 每个控制通道使用独立的 ready / metadata / address / payload / error 通知槽。阶段结束的双向握手完成后复用这些槽。仅基础通道分配通知资源，alternate 通道只搬数据；metadata 和 direct 的本地完成事件顺序复用。
+- Dispatch 消耗 4 个严格递增 epoch；Combine 默认消耗 3 个，一轮共 7 个。关闭计数复用时 Combine 消耗 4 个，一轮共 8 个。payload 为零的 rank 仍参与控制协议。超时后不能继续复用该 communicator，需要结束这一组进程重新启动。
 - AIV 和 CCU 在不同 stream 上运行；不依赖 sleep，不以同 stream 顺序代替 XN/CKE 握手。AIV kernel 退出前等待最终传输完成。
 
 helper 使用最终目标地址的 EID Write，不分配应用层 relay payload HBM 缓冲。首副本接收卡与归并卡仍有必要的 HBM 工作区。
@@ -43,7 +43,8 @@ helper 使用最终目标地址的 EID Write，不分配应用层 relay payload 
 | 每算子显式启动 | 1 AIV + 1 CCU，独立于 peer 数量 |
 | 多路径 planning | 每算子最多 1 次；direct-only 为 0 |
 | 运行阶段 HCCL 调用 | 0；必要计数交换改由 CCU 实现 |
-| metadata 通信 | 每阶段一轮全 EP 计数交换，尚未压成节点摘要 |
+| metadata 通信 | Dispatch 两轮全 EP 计数；Combine 默认零计数交换 + 一轮 64B/rank 预算/错误控制，尚未压成节点摘要 |
+| AIV 并行 | Dispatch / Combine 独立配置 1/2/4/8/16 blocks，默认 1/1；不增加 kernel 启动 |
 | planner 放置 | 每 rank 的 AIV 重放本物理节点相同的选择过程；不搜索其他节点的流 |
 | planner 范围 | 当前物理节点的有向卡对 × 已验证候选 × 3 个分流比例；实际字节数取当前阶段 dtype |
 | 批量传输 | 多 peer payload 在等待完成之前发起；不存在 Host 逐 peer Submit/Wait |
@@ -52,7 +53,7 @@ helper 使用最终目标地址的 EID Write，不分配应用层 relay payload 
 
 本版选择每 rank 重算本节点的小计划，避免新增 leader 计划广播与屏障。没有实现“仅节点 rank 0 计算后把计划分发给其余卡”。同节点各 rank 使用相同矩阵、路径目录和确定性顺序，因此得到一致的节点资源分配。
 
-本轮首先解决下发与逐 peer 等待的结构问题。Pack/Expand/归并仍使用单 AIV block 的参考实现，存在逐行复制；两个阶段仍有明确边界，没有 token tile 流水或通信与专家 GEMM 的重叠。**不能根据两次启动声称已经复现模拟器约 18% 的收益。** 应先测 direct-only 对 multipath，再与生产算子做同 dtype、同路由、同计时范围对照。
+本轮加入计数复用及多核 Pack/Expand/归并。core 0 准备路由描述符、计数和归并索引，数据工作按互不重叠的 512B 输出区间分给全部 blocks；归并保持固定贡献顺序，不用浮点原子操作。描述符准备与 planning 仍为单核，复制和归并仍有标量循环；两个阶段仍有明确边界，没有 token tile 流水或通信与专家 GEMM 的重叠。**不能根据两次启动声称已经复现模拟器约 18% 的收益。** 应先测 direct-only 对 multipath，再与生产算子做同 dtype、同路由、同计时范围对照。
 
 Python 适配器为处理 torch_npu host task queue，会同步 producer 并分配输出，适合正确性验证。`benchmark_fused.py` 预分配并直接调用 C API，分别报告 ACL event 与 Host enqueue+等待时间；不把初始化、量化或假专家计算算进通信微基准。真实模型性能仍需要计入这些部分。
 
@@ -65,3 +66,13 @@ XN、CCU event、指令和 channel 资源随 EP/candidates 增长。EP64/128 有
 每个 rank 使用自己本地的 IO die，现场八卡曾验证 `0,0,0,0,1,1,1,1`；该数组不是所有机器的默认拓扑。必须核实物理卡顺序再填写 `--dies`。
 
 混合 dtype 的 vLLM DeepSeek V4.1 prefill 源码依据、scale 形状与 BF16 分层舍入规则见 [DTYPES.md](DTYPES.md)。本目录没有接入真实 GMM / MegaMoE，也不承诺与仅最终一次 BF16 舍入的算子逐位一致。
+
+## 计数复用与 AIV 档位
+
+Python 构造参数：`dispatch_aiv=1, combine_aiv=1, reuse_counts=True`。两方向可独立选择 1/2/4/8/16，例如 Dispatch=4、Combine=8；配置必须在所有 rank 一致，且不得超过设备可用 Vector 核数。核心数增加只改变同一个 AIV kernel 的 block 数。
+
+测试及微基准使用 `--dispatch-aiv 4 --combine-aiv 8`；`--no-reuse-counts` 恢复 Combine 两轮完整计数交换，作为同执行器对照。默认保守地保持 1/1，待实测决定部署档位。
+
+复用只适用于本 handle 当前一对 Dispatch→Combine 的计数与映射，不跨 batch 使用旧路由。缓存有代际校验，并将 Combine 实际打包记录数与缓存转置逐项比较；不匹配报错。按 Combine dtype 重新计算字节数、偏移和计划，不能沿用 FP8 Dispatch 的字节长度或 helper 选择。第一阶段每 rank 交换最新 TX/RX 背景预算、错误和代际共 64B；第二阶段错误检查并入原有接收地址握手，不独立交换计数。
+
+上机档位正确性见 [FUSED_VALIDATION.md 第 3a 步](FUSED_VALIDATION.md#3a-计数复用与-aiv-档位正确性)，性能扫描见第 6a 步。CPU 等价性不能证明 NPU 多核屏障、缓存可见性或性能收益。

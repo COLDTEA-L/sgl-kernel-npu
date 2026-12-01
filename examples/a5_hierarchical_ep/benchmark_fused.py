@@ -46,6 +46,9 @@ def main():
     p.add_argument("--background-bytes", type=int, default=0)
     p.add_argument("--require-multipath", action="store_true")
     p.add_argument("--output", default="logs/fused_benchmark.json")
+    p.add_argument("--dispatch-aiv", type=int, choices=(1, 2, 4, 8, 16), default=1)
+    p.add_argument("--combine-aiv", type=int, choices=(1, 2, 4, 8, 16), default=1)
+    p.add_argument("--no-reuse-counts", action="store_true", help="re-exchange Combine counts for a matched baseline")
     add_die_arguments(p)
     args = p.parse_args()
     if min(args.tokens, args.width, args.topk, args.group_size, args.ranks_per_node, args.iterations) <= 0 or min(args.warmup, args.background_bytes) < 0:
@@ -91,7 +94,8 @@ def main():
         ep = HierarchicalEP(args.tokens, args.width, args.topk,
             [r//args.group_size for r in range(world)], [r//args.ranks_per_node for r in range(world)],
             dies=dies, max_paths=args.max_paths, enable_l1=args.enable_l1, manifest=args.manifest,
-            dispatch_dtype=dtype, combine_dtype=torch.bfloat16, direct_only=policy == "direct")
+            dispatch_dtype=dtype, combine_dtype=torch.bfloat16, direct_only=policy == "direct", dispatch_aiv=args.dispatch_aiv,
+            combine_aiv=args.combine_aiv, reuse_counts=not args.no_reuse_counts)
         output = torch.empty((ep.capacity, args.width), dtype=torch.uint8 if scale is not None else dtype, device="npu")
         ids = torch.empty(ep.capacity, dtype=torch.int32, device="npu")
         count = torch.empty(1, dtype=torch.int64, device="npu")
@@ -120,8 +124,11 @@ def main():
                              elapsed(events[0], events[2]), wall])
         status = ep.synchronize()
         metrics = ep.execution_metrics()
-        assert status["sequence"] == (args.warmup+args.iterations)*8
+        assert status["sequence"] == (args.warmup+args.iterations)*(8 if args.no_reuse_counts else 7)
         assert metrics["plan_calls"] == (0 if policy == "direct" else 1)
+        assert metrics["count_rounds"] == (2 if args.no_reuse_counts else 0)
+        assert metrics["control_rounds"] == (0 if args.no_reuse_counts else 1)
+        assert metrics["aiv_blocks"] == args.combine_aiv
         gathered = [None]*world
         dist.all_gather_object(gathered, dict(samples=rows, metrics=metrics, status=status))
         if rank == 0:

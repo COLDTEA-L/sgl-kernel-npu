@@ -3,13 +3,15 @@
 namespace hep {
 struct Layout {
     uint64_t send, recv, accum, counts, matrix, offsets, index, mapping, state,
-        choices, loads, paths, capacities, groups, nodes, xnMap, lastChoices, metrics, bytes;
+        choices, loads, paths, capacities, groups, nodes, xnMap, lastChoices, metrics, countCache, cacheEpoch, control, controlMatrix,
+        tasks, heads, tails, next, bytes;
 };
 struct Device {
     Config config;
     Layout layout;
     uint64_t arena, xn[XnCount], gate;
     uint32_t directOnly = 0;
+    uint32_t dispatchCores = 1, combineCores = 1, reuseCounts = 1;
 };
 struct DispatchArgs {
     uint64_t hidden, ranks, experts, weights, background, output, ids, count, scales, outputScales;

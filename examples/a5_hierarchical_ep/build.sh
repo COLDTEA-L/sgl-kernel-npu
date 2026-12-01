@@ -5,6 +5,8 @@ output_dir=${BUILD_DIR:-"${source_dir}/build"}
 mkdir -p "${output_dir}"
 g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_core.cc" -o "${output_dir}/test_core"
 "${output_dir}/test_core" ${HEP_TEST_LEGACY_FP32:+--legacy-fp32}
+g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_parallel.cc" -o "${output_dir}/test_parallel"
+"${output_dir}/test_parallel"
 python3 "${source_dir}/test_tools.py"
 if python3 -c 'import torch' >/dev/null 2>&1; then
   g++ -std=c++17 -O2 -fPIC -shared "${source_dir}/test_codec.cc" -o "${output_dir}/libtest_codec.so"
@@ -15,10 +17,18 @@ fi
 if [[ ${1:-} == --cpu-only ]]; then exit 0; fi
 cann_root=$(readlink -f "${ASCEND_HOME_PATH:-/usr/local/Ascend/cann}")
 compiler="${cann_root}/bin/bisheng"
+ascendc_root=${ASCENDC_INCLUDE_PATH:-"${cann_root}/compiler/tikcpp/tikcfw"}
+if [[ ! -f "$ascendc_root/kernel_operator.h" ]]; then
+  ascendc_root="${cann_root}/compiler/ascendc/include/basic_api"
+fi
+if [[ ! -f "$ascendc_root/kernel_operator.h" ]]; then
+  echo "AscendC headers missing; set ASCENDC_INCLUDE_PATH to this CANN installation's kernel_operator.h directory" >&2
+  exit 1
+fi
 export LD_LIBRARY_PATH="${cann_root}/lib64:${LD_LIBRARY_PATH:-}"
 "${compiler}" --version
 "${compiler}" -xcce --cce-aicore-arch=dav-c310-vec -std=c++17 -O2 -fPIC \
-  -DREGISTER_BASE -DNPU_ARCH=3510 -I"${source_dir}" -I"${cann_root}/include" \
+  -DREGISTER_BASE -DNPU_ARCH=3510 -I"${ascendc_root}" -I"${ascendc_root}/interface" -I"${ascendc_root}/impl" -I"${source_dir}" -I"${cann_root}/include" \
   -I"${cann_root}/pkg_inc" -I"${cann_root}/pkg_inc/runtime" -I"${cann_root}/pkg_inc/runtime/runtime" \
   -mllvm -cce-aicore-dcci-insert-for-scalar=false \
   -c "${source_dir}/device.cpp" -o "${output_dir}/device.o"
@@ -36,7 +46,7 @@ import ctypes, sys
 library = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
 for name in ('hep_create', 'hep_dispatch', 'hep_create_v2', 'hep_dispatch_v2',
              'hep_record_bytes', 'hep_combine', 'hep_synchronize', 'hep_close',
-             'hep_set_direct_only', 'hep_execution_metrics'):
+             'hep_set_direct_only', 'hep_execution_metrics', 'hep_configure', 'hep_execution_metrics_v2'):
     getattr(library, name)
 print('ABI_CHECK PASS (no NPU execution)')
 PY

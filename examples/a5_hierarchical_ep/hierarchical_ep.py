@@ -16,7 +16,8 @@ from topology_config import normalize_dies
 class HierarchicalEP:
     def __init__(self, tokens, width, topk, groups, nodes, dies=None, capacity=None,
                  max_paths=8, enable_l1=False, manifest=None, library=None,
-                 dispatch_dtype=torch.float8_e4m3fn, combine_dtype=torch.bfloat16, direct_only=False):
+                 dispatch_dtype=torch.float8_e4m3fn, combine_dtype=torch.bfloat16, direct_only=False,
+                 dispatch_aiv=1, combine_aiv=1, reuse_counts=True):
         if not dist.is_initialized() or dist.get_backend() != "gloo":
             raise ValueError("initialize the Gloo control process group first")
         self.rank, self.world = dist.get_rank(), dist.get_world_size()
@@ -47,6 +48,8 @@ class HierarchicalEP:
         self.lib.hep_close.argtypes = [p]
         self.lib.hep_set_direct_only.argtypes = [p, u]
         self.lib.hep_execution_metrics.argtypes = [p, p]
+        self.lib.hep_execution_metrics_v2.argtypes = [p, p]
+        self.lib.hep_configure.argtypes = [p, u, u, u]
         dies = normalize_dies(dies, self.world)
         if any(len(v) != self.world for v in (groups, nodes, dies)):
             raise ValueError("topology arrays must have WORLD_SIZE entries")
@@ -65,6 +68,7 @@ class HierarchicalEP:
                     str(manifest).encode() if manifest else None, *roots,
                     dtype_ids[dispatch_dtype], dtype_ids[combine_dtype], C.byref(self.handle)))
         self._check(self.lib.hep_set_direct_only(self.handle, int(direct_only)))
+        self._check(self.lib.hep_configure(self.handle, dispatch_aiv, combine_aiv, int(reuse_counts)))
 
     def _check(self, code):
         if code:
@@ -187,7 +191,9 @@ class HierarchicalEP:
                 if rows[6*p+1] or rows[6*p+2]]
 
     def execution_metrics(self):
-        data = (C.c_uint64*12)()
-        self._check(self.lib.hep_execution_metrics(self.handle, data))
+        data = (C.c_uint64*17)()
+        self._check(self.lib.hep_execution_metrics_v2(self.handle, data))
         return dict(plan_calls=data[0], metadata_rounds=data[1], payload_rounds=data[2],
-                    plan_phase=data[3], relay_bytes=list(data[4:8]), relay_flows=list(data[8:12]))
+                    plan_phase=data[3], relay_bytes=list(data[4:8]), relay_flows=list(data[8:12]),
+                    count_rounds=data[12], control_rounds=data[13], cached_phases=data[14],
+                    metadata_sent_bytes=data[15], aiv_blocks=data[16])

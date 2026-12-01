@@ -15,7 +15,7 @@ for group in 1 8 4 2; do
     --group-size "$group" --ranks-per-node 8 "${group_args[@]}" 2>&1 | tee "$log_dir/group_${group}.log"
   grep -q '^HEP_DISTRIBUTED_PASS world=8 ' "$log_dir/group_${group}.log"
 done
-for error in invalid_rank capacity; do
+for error in invalid_rank capacity combine_background; do
   timeout --kill-after=10s 600s torchrun --standalone --nproc_per_node=8 test_distributed.py \
     --group-size 4 --inject "$error" "$@" 2>&1 | tee "$log_dir/${error}.log"
   grep -q "^HEP_EXPECTED_ERROR_PASS ${error}" "$log_dir/${error}.log"

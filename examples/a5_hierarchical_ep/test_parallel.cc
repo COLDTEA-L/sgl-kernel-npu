@@ -1,0 +1,156 @@
+// Reuse the independent legacy scalar reference and topology fixtures. Its
+// main is not run: this suite compares new worker code against that reference.
+#define main hep_scalar_reference_main
+#include "test_core.cc"
+#undef main
+#include "parallel.h"
+#include <cstring>
+
+namespace {
+struct Scratch {
+    std::vector<uint32_t> task,head,tail,next;
+    explicit Scratch(uint32_t n):task(n),head(n),tail(n),next(n) {}
+    hep::Work work() {return {task.data(),head.data(),tail.data(),next.data(),0};}
+};
+void Packed(Rank& a,Rank& b) {
+    Check(a.state.error==b.state.error,"parallel error mismatch");
+    Check(a.state.packed==b.state.packed&&a.counts==b.counts,"parallel counts mismatch");
+    const auto bytes=a.state.packed*hep::WireStride(a.c,a.state.phase);
+    Check(!std::memcmp(a.send.data(),b.send.data(),bytes),"parallel packed payload mismatch");
+}
+void CachedExchange(std::vector<Rank>& ranks,const std::vector<std::vector<uint64_t>>& cache) {
+    auto world=ranks.size();
+    for(auto& r:ranks) {
+        hep::RestoreCounts(r.c,r.mem(),cache[r.c.rank].data(),17,17);
+        Check(!r.state.error,"valid transpose rejected");
+        for(uint32_t s=0;s<world;++s) {
+            for(uint32_t d=0;d<world;++d)
+                Check(r.matrix[s*hep::CountPitch(r.c)+d]==ranks[s].counts[d],"cached transpose != actual counts");
+            for(uint32_t k=0;k<3;++k) r.matrix[s*hep::CountPitch(r.c)+world+k]=ranks[s].counts[world+k];
+        }
+        hep::Plan(r.c,r.mem(),hep::NeedsMultipath(r.state.phase));
+    }
+    for(auto& src:ranks) for(auto& dst:ranks) if(src.c.rank!=dst.c.rank) {
+        const auto choice=src.choices[src.c.rank*world+dst.c.rank];
+        const auto bytes=choice.directBytes+choice.relayBytes;
+        auto* input=src.send.data()+src.offsets[dst.c.rank]*hep::WireStride(src.c,src.state.phase);
+        auto* output=dst.recv.data()+dst.offsets[world+src.c.rank]*hep::WireStride(dst.c,dst.state.phase);
+        std::copy(input,input+bytes,output);
+    }
+}
+void ParallelCase(uint32_t world,uint32_t group,uint32_t width,uint32_t dtype,uint32_t cores,bool weighted) {
+    std::vector<Rank> ref,actual;std::vector<Scratch> scratch;
+    for(uint32_t r=0;r<world;++r) {
+        ref.emplace_back(r,world,group,0,width,dtype,hep::Bf16);
+        actual.emplace_back(r,world,group,0,width,dtype,hep::Bf16);
+        scratch.emplace_back(actual.back().c.capacity);
+    }
+    std::vector<std::vector<uint8_t>> source(world),scales(world),outRef(world),outActual(world),
+        scaleRef(world),scaleActual(world),expert(world),finalRef(world),finalActual(world);
+    std::vector<std::vector<uint64_t>> first(world),second(world);
+    for(uint32_t epoch=0;epoch<3;++epoch) {
+        for(uint32_t id=0;id<world;++id) {
+            auto& a=actual[id];auto& r=ref[id];const auto c=a.c;
+            r.state=hep::State{};a.state=hep::State{};
+            for(uint32_t t=0;t<c.tokens;++t) for(uint32_t k=0;k<c.topk;++k) {
+                auto i=t*c.topk+k;
+                r.routes[i]=a.routes[i]=epoch==1?0:(id*3+t+k/2+epoch)%world;
+                r.experts[i]=a.experts[i]=k%3;r.weights[i]=a.weights[i]=(k+1)*.03125F;
+            }
+            source[id].resize(c.tokens*hep::DispatchBytes(c));scales[id].resize(c.tokens*hep::ScaleBytes(c));
+            for(uint32_t i=0;i<source[id].size();++i) source[id][i]=uint8_t(i+id*31+epoch);
+            for(uint32_t i=0;i<scales[id].size();++i) scales[id][i]=uint8_t(i*3+id+epoch);
+            hep::PackDispatch(c,r.mem(),source[id].data(),r.routes.data(),r.experts.data(),r.weights.data(),scales[id].data());
+            hep::PrepareDispatch(c,a.mem(),scratch[id].work(),a.routes.data(),a.experts.data(),a.weights.data(),!scales[id].empty());
+            for(uint32_t core=cores;core-->0;) hep::CopyDispatch(c,a.mem(),scratch[id].work(),source[id].data(),scales[id].data(),core,cores);
+            hep::EndPack(c,r.mem(),nullptr);hep::EndPack(c,a.mem(),nullptr);Packed(r,a);
+        }
+        Exchange(ref);Exchange(actual);
+        for(uint32_t id=0;id<world;++id) {
+            auto& a=actual[id];auto& r=ref[id];first[id]=a.matrix;
+            hep::PackExpand(r.c,r.mem());hep::PrepareFanout(a.c,a.mem(),scratch[id].work());
+            for(uint32_t core=0;core<cores;++core) hep::CopyFanout(a.c,a.mem(),scratch[id].work(),core,cores);
+            hep::EndPack(r.c,r.mem(),nullptr);hep::EndPack(a.c,a.mem(),nullptr);Packed(r,a);
+        }
+        Exchange(ref);Exchange(actual);
+        for(uint32_t id=0;id<world;++id) {
+            auto& a=actual[id];auto& r=ref[id];auto c=a.c;second[id]=a.matrix;
+            outRef[id].resize(c.capacity*hep::DispatchBytes(c));outActual[id].resize(outRef[id].size());
+            scaleRef[id].resize(c.capacity*hep::ScaleBytes(c));scaleActual[id].resize(scaleRef[id].size());
+            hep::Expand(c,r.mem(),outRef[id].data(),r.ids.data(),&r.valid,scaleRef[id].data());
+            hep::PrepareExperts(c,a.mem(),scratch[id].work(),a.ids.data(),&a.valid,!scaleActual[id].empty());
+            for(uint32_t core=cores;core-->0;) {
+                hep::CopyExpertPart(c,a.mem(),scratch[id].work(),outActual[id].data(),hep::DispatchBytes(c),0,core,cores);
+                hep::CopyExpertPart(c,a.mem(),scratch[id].work(),scaleActual[id].data(),hep::ScaleBytes(c),hep::DispatchBytes(c),core,cores);
+            }
+            Check(r.valid==a.valid,"expert count mismatch");
+            Check(std::equal(outRef[id].begin(),outRef[id].begin()+a.valid*hep::DispatchBytes(c),outActual[id].begin()),"parallel expert payload");
+            Check(std::equal(scaleRef[id].begin(),scaleRef[id].begin()+a.valid*hep::ScaleBytes(c),scaleActual[id].begin()),"parallel expert scales");
+            Check(!std::memcmp(r.mapping.data(),a.mapping.data(),a.valid*sizeof(hep::Mapping)),"parallel mapping mismatch");
+            Check(std::equal(r.ids.begin(),r.ids.begin()+r.valid,a.ids.begin()),"parallel expert ids");
+            expert[id].resize(c.capacity*c.width*2);
+            for(uint32_t i=0;i<a.valid;++i) for(uint32_t j=0;j<width;++j) {
+                const auto map=a.mapping[i];
+                hep::StoreNumber(expert[id].data(),uint64_t(i)*width+j,hep::Bf16,
+                    ExpertValue(map.source,map.token,map.expert,id,j));
+            }
+            hep::PackCombine(c,r.mem(),expert[id].data(),weighted);
+            hep::PrepareReduction(c,a.mem(),scratch[id].work(),false);
+            for(uint32_t core=0;core<cores;++core) hep::ReduceWire(c,a.mem(),scratch[id].work(),expert[id].data(),weighted,false,core,cores);
+            // Refresh Combine budget: cached Dispatch fields must not supply it.
+            const uint64_t bg[]={epoch==2?uint64_t(1)<<30:0,0};
+            hep::EndPack(c,r.mem(),bg);hep::EndPack(c,a.mem(),bg);Packed(r,a);
+        }
+        Exchange(ref);CachedExchange(actual,second);
+        for(uint32_t id=0;id<world;++id) {
+            auto& a=actual[id];auto& r=ref[id];
+            for(uint32_t peer=0;peer<world;++peer) {
+                const auto x=r.choices[a.c.rank*world+peer],y=a.choices[a.c.rank*world+peer];
+                Check(x.directBytes==y.directBytes&&x.relayBytes==y.relayBytes&&x.path==y.path,"stale budget in cached plan");
+            }
+            hep::PackReturn(r.c,r.mem());hep::PrepareReduction(a.c,a.mem(),scratch[id].work(),true);
+            for(uint32_t core=cores;core-->0;) hep::ReduceWire(a.c,a.mem(),scratch[id].work(),nullptr,false,true,core,cores);
+            hep::EndPack(r.c,r.mem(),nullptr);hep::EndPack(a.c,a.mem(),nullptr);Packed(r,a);
+        }
+        Exchange(ref);CachedExchange(actual,first);
+        for(uint32_t id=0;id<world;++id) {
+            auto& a=actual[id];auto& r=ref[id];auto c=a.c;
+            finalRef[id].resize(c.tokens*c.width*2);finalActual[id].resize(finalRef[id].size());
+            hep::Finish(c,r.mem(),finalRef[id].data());hep::PrepareFinal(c,a.mem(),scratch[id].work());
+            for(uint32_t core=0;core<cores;++core) hep::ReduceFinal(c,a.mem(),scratch[id].work(),finalActual[id].data(),core,cores);
+            Check(finalRef[id]==finalActual[id],"parallel combine differs from scalar reference");
+        }
+    }
+    std::printf("PARALLEL_CASE_PASS world=%u group=%u width=%u dtype=%u cores=%u weighted=%u\n",world,group,width,dtype,cores,weighted);
+}
+void CacheErrors() {
+    Rank r(0,8,4);auto cache=r.matrix;
+    cache[hep::CountPitch(r.c)]=7;r.counts[1]=7;
+    hep::RestoreCounts(r.c,r.mem(),cache.data(),23,23);
+    Check(!r.state.error,"valid count cache");
+    r.counts[1]=6;hep::RestoreCounts(r.c,r.mem(),cache.data(),23,23);
+    Check(r.state.error==hep::BadRecord,"count drift must fail");
+    r.state.error=0;r.counts[1]=7;hep::RestoreCounts(r.c,r.mem(),cache.data(),22,23);
+    Check(r.state.error==hep::BadRecord,"stale generation must fail");
+    Rank small(0,8,4,1);Scratch w(1);
+    std::fill(small.routes.begin(),small.routes.end(),0);
+    hep::PrepareDispatch(small.c,small.mem(),w.work(),small.routes.data(),small.experts.data(),small.weights.data(),false);
+    Check(small.state.error==hep::Capacity,"parallel capacity error");
+    std::puts("COUNT_CACHE_PASS transpose/generation/count-drift/fresh-budget");
+}
+}
+int main() {
+    try {
+        CacheErrors();
+        for(uint32_t cores:{1U,2U,4U,8U,16U}) for(uint32_t dtype:{hep::Bf16,hep::Fp8E4m3}) {
+            ParallelCase(8,4,65,dtype,cores,false);
+            ParallelCase(8,8,5120,dtype,cores,true);
+            ParallelCase(32,8,129,dtype,cores,false);
+        }
+        ParallelCase(3,2,7,hep::Bf16,4,false);
+        ParallelCase(8,1,32,hep::Fp8E4m3,16,false);
+        ParallelCase(8,2,64,hep::Fp8E4m3,8,false);
+        std::puts("PARALLEL_SUITE_PASS (CPU equivalence; no NPU concurrency execution)");
+        return 0;
+    } catch(const std::exception& e) {std::fprintf(stderr,"PARALLEL_FAIL %s\n",e.what());return 1;}
+}

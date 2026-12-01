@@ -1,7 +1,9 @@
 #include <pto/pto-inst.hpp>
+#include <kernel_operator.h>
 #define HEP_FN __aicore__ inline
 #define HEP_GM __gm__
 #include "device.h"
+#include "parallel.h"
 
 __aicore__ inline hep::Memory GetMemory(hep::Device d) {
     auto a = d.arena;
@@ -58,28 +60,77 @@ __global__ __aicore__ void InitKernel(hep::Device d) {
 }
 extern "C" void hep_init_launch(void* stream, hep::Device d) { InitKernel<<<1,nullptr,stream>>>(d); }
 
-// Called inside each specialized operator, never launched as a separate kernel.
-// Metadata is a small CCU all-peer exchange into fixed, registered HBM slots.
-__aicore__ inline bool Exchange(hep::Device d, uint64_t& epoch) {
-    auto m=GetMemory(d); const auto c=d.config;
-    hep::CopyBytes(m.matrix+uint64_t(c.rank)*hep::CountPitch(c),m.counts,hep::CountPitch(c)*8ULL);
-    Signal(d,++epoch);
-    if (!Await(d,epoch)) return false;
-    ++Metrics(d)->metadataRounds;
+__aicore__ inline hep::Work GetWork(hep::Device d) {
+    return {reinterpret_cast<__gm__ uint32_t*>(d.arena+d.layout.tasks),
+        reinterpret_cast<__gm__ uint32_t*>(d.arena+d.layout.heads),
+        reinterpret_cast<__gm__ uint32_t*>(d.arena+d.layout.tails),
+        reinterpret_cast<__gm__ uint32_t*>(d.arena+d.layout.next),0};
+}
+__aicore__ inline void Barrier(hep::Device d) {
+    Flush(d.arena);
+    if(get_block_num()>1) AscendC::SyncAll<true>();
+    Flush(d.arena);
+}
+__aicore__ inline __gm__ uint64_t* CacheEpoch(hep::Device d) {
+    return reinterpret_cast<__gm__ uint64_t*>(d.arena+d.layout.cacheEpoch);
+}
+__aicore__ inline __gm__ uint64_t* CountCache(hep::Device d,uint32_t phase) {
+    return reinterpret_cast<__gm__ uint64_t*>(d.arena+d.layout.countCache)+
+        uint64_t(phase)*d.config.world*hep::CountPitch(d.config);
+}
+// Only core 0 runs the control/planner path. Other resident cores join Barrier.
+// Combine reuses transposed Dispatch counts, with fresh budget/error control.
+__aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchEpoch) {
+    auto m=GetMemory(d);const auto c=d.config;
+    const bool combine=m.state->phase>=hep::CombinePrimary;
+    const bool reuse=combine&&d.reuseCounts;
+    const uint64_t mode=!reuse?hep::FullCounts:
+        m.state->phase==hep::CombinePrimary?hep::ControlOnly:hep::PayloadOnly;
+    if(reuse) {
+        hep::RestoreCounts(c,m,CountCache(d,m.state->phase==hep::CombinePrimary?1:0),*CacheEpoch(d),dispatchEpoch);
+        ++Metrics(d)->cachedPhases;
+    }
+    if(mode==hep::FullCounts) {
+        hep::CopyBytes(m.matrix+uint64_t(c.rank)*hep::CountPitch(c),m.counts,hep::CountPitch(c)*8ULL);
+    } else if(mode==hep::ControlOnly) {
+        auto* control=reinterpret_cast<__gm__ uint64_t*>(d.arena+d.layout.control);
+        for(uint32_t i=0;i<8;++i) control[i]=0;
+        control[0]=m.state->error;control[1]=m.counts[c.world+1];control[2]=m.counts[c.world+2];
+        control[3]=*CacheEpoch(d);
+        hep::CopyBytes(reinterpret_cast<__gm__ uint64_t*>(d.arena+d.layout.controlMatrix)+c.rank*8,control,64);
+    }
+    if(mode!=hep::PayloadOnly) {
+        WriteSlot(d.xn[hep::CommandMode],mode);
+        Signal(d,++epoch);
+        if(!Await(d,epoch)) return false;
+        ++Metrics(d)->metadataRounds;
+        if(mode==hep::FullCounts) {
+            ++Metrics(d)->countRounds;
+            Metrics(d)->metadataSentBytes+=(c.world-1)*hep::CountPitch(c)*8ULL;
+            if(!combine) hep::CopyBytes(CountCache(d,uint32_t(m.state->phase)),m.matrix,
+                uint64_t(c.world)*hep::CountPitch(c)*8);
+        } else {
+            ++Metrics(d)->controlRounds;Metrics(d)->metadataSentBytes+=(c.world-1)*64ULL;
+            auto* controls=reinterpret_cast<__gm__ uint64_t*>(d.arena+d.layout.controlMatrix);
+            for(uint32_t p=0;p<c.world;++p) {
+                auto* row=m.matrix+uint64_t(p)*hep::CountPitch(c);
+                row[c.world]=controls[p*8];row[c.world+1]=controls[p*8+1];row[c.world+2]=controls[p*8+2];
+                if(controls[p*8+3]!=dispatchEpoch) row[c.world]=hep::BadRecord;
+            }
+        }
+    }
     const bool planning=hep::NeedsMultipath(m.state->phase);
-    const auto beforeBytes=m.state->relayBytes, beforeFlows=m.state->relayFlows;
-    hep::Plan(c,m,planning && !d.directOnly);
-    if (planning) {
-        Metrics(d)->planCalls=d.directOnly?0:1;
-        Metrics(d)->planPhase=m.state->phase;
-        // Preserve Combine's stage-1 choices across its direct-only return.
+    const auto beforeBytes=m.state->relayBytes,beforeFlows=m.state->relayFlows;
+    hep::Plan(c,m,planning&&!d.directOnly);
+    if(planning) {
+        Metrics(d)->planCalls=d.directOnly?0:1;Metrics(d)->planPhase=m.state->phase;
         hep::CopyBytes(reinterpret_cast<__gm__ uint8_t*>(d.arena+d.layout.lastChoices),
             m.choices+uint64_t(c.rank)*c.world,c.world*sizeof(hep::Choice));
     }
     Metrics(d)->relayBytes[m.state->phase]=m.state->relayBytes-beforeBytes;
     Metrics(d)->relayFlows[m.state->phase]=m.state->relayFlows-beforeFlows;
     auto* addresses=reinterpret_cast<__gm__ uint64_t*>(d.arena+d.layout.xnMap);
-    for (uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
+    for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
         auto choice=hep::Read(m.choices+uint64_t(c.rank)*c.world+p);
         if(m.state->error) choice=hep::Choice{};
         const auto base=p*hep::PeerFields;
@@ -89,49 +140,76 @@ __aicore__ inline bool Exchange(hep::Device d, uint64_t& epoch) {
         WriteSlot(addresses[base+hep::RelayBytes],choice.relayBytes);
         WriteSlot(addresses[base+hep::PathIndex],choice.path);
     }
+    WriteSlot(d.xn[hep::ErrorStatus],m.state->error);
+    WriteSlot(d.xn[hep::CommandMode],hep::PayloadOnly);
     Signal(d,++epoch);
-    if (!Await(d,epoch)) return false;
+    if(!Await(d,epoch)) return false;
+    const auto error=*reinterpret_cast<volatile __gm__ uint64_t*>(d.xn[hep::ErrorStatus]);
+    m.state->error=hep::Max(m.state->error,error);
     ++Metrics(d)->payloadRounds;
     return true;
 }
-__global__ __aicore__ void DispatchKernel(hep::Device d, hep::DispatchArgs a, uint64_t epoch) {
-    if(get_block_idx()) return;
-    Flush(d.arena);
-    auto m=GetMemory(d);
-    if(m.state->error==hep::DeviceTimeout) return;
-    hep::Store(m.state,hep::State{});
-    hep::Store(Metrics(d),hep::Metrics{});
-    hep::PackDispatch(d.config,m,reinterpret_cast<__gm__ uint8_t*>(a.hidden),
-        reinterpret_cast<__gm__ int32_t*>(a.ranks),reinterpret_cast<__gm__ int32_t*>(a.experts),
-        reinterpret_cast<__gm__ float*>(a.weights),reinterpret_cast<__gm__ uint8_t*>(a.scales));
-    hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
-    if(!Exchange(d,epoch)) return; // first copies: direct, no helper search
-    hep::PackExpand(d.config,m);
-    hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
-    if(!Exchange(d,epoch)) return; // intra-group fanout: the only Dispatch plan
-    hep::Expand(d.config,m,reinterpret_cast<__gm__ uint8_t*>(a.output),
-        reinterpret_cast<__gm__ int32_t*>(a.ids),reinterpret_cast<__gm__ uint64_t*>(a.count),
-        reinterpret_cast<__gm__ uint8_t*>(a.outputScales));
-    Flush(d.arena);
+[[bisheng::core_ratio(0,1)]] __global__ __aicore__ void DispatchKernel(hep::Device d,hep::DispatchArgs a,uint64_t epoch) {
+    const auto core=get_block_idx(),cores=get_block_num();
+    Flush(d.arena);auto m=GetMemory(d);auto w=GetWork(d);
+    if(core==0&&m.state->error!=hep::DeviceTimeout) {
+        hep::Store(m.state,hep::State{});hep::Store(Metrics(d),hep::Metrics{});
+        Metrics(d)->aivBlocks=cores;*CacheEpoch(d)=0;
+        hep::PrepareDispatch(d.config,m,w,reinterpret_cast<__gm__ int32_t*>(a.ranks),
+            reinterpret_cast<__gm__ int32_t*>(a.experts),reinterpret_cast<__gm__ float*>(a.weights),a.scales!=0);
+    }
+    Barrier(d);if(m.state->error==hep::DeviceTimeout) return;
+    hep::CopyDispatch(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.hidden),
+        reinterpret_cast<__gm__ uint8_t*>(a.scales),core,cores);
+    Barrier(d);
+    if(core==0) {
+        hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
+        if(Exchange(d,epoch,0)) hep::PrepareFanout(d.config,m,w);
+    }
+    Barrier(d);if(m.state->error==hep::DeviceTimeout) return;
+    hep::CopyFanout(d.config,m,w,core,cores);
+    Barrier(d);
+    if(core==0) {
+        hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
+        if(Exchange(d,epoch,0)) {
+            hep::PrepareExperts(d.config,m,w,reinterpret_cast<__gm__ int32_t*>(a.ids),
+                reinterpret_cast<__gm__ uint64_t*>(a.count),a.outputScales!=0);
+            if(!m.state->error) *CacheEpoch(d)=epoch;
+        }
+    }
+    Barrier(d);if(m.state->error==hep::DeviceTimeout) return;
+    hep::CopyExpertPart(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.output),hep::DispatchBytes(d.config),0,core,cores);
+    hep::CopyExpertPart(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.outputScales),hep::ScaleBytes(d.config),hep::DispatchBytes(d.config),core,cores);
+    Barrier(d);
 }
-__global__ __aicore__ void CombineKernel(hep::Device d, hep::CombineArgs a, uint64_t epoch) {
-    if(get_block_idx()) return;
-    Flush(d.arena);
-    auto m=GetMemory(d);
-    if(m.state->error==hep::DeviceTimeout) return;
-    hep::Store(Metrics(d),hep::Metrics{});
-    hep::PackCombine(d.config,m,reinterpret_cast<__gm__ uint8_t*>(a.input),a.weighted!=0);
-    hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
-    if(!Exchange(d,epoch)) return; // intra-group gather: the only Combine plan
-    hep::PackReturn(d.config,m);
-    hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
-    if(!Exchange(d,epoch)) return; // aggregated return: direct, no helper search
-    hep::Finish(d.config,m,reinterpret_cast<__gm__ uint8_t*>(a.output));
-    Flush(d.arena);
+[[bisheng::core_ratio(0,1)]] __global__ __aicore__ void CombineKernel(hep::Device d,hep::CombineArgs a,uint64_t epoch) {
+    const auto core=get_block_idx(),cores=get_block_num();const auto dispatchEpoch=epoch;
+    Flush(d.arena);auto m=GetMemory(d);auto w=GetWork(d);
+    if(core==0) {
+        hep::Store(Metrics(d),hep::Metrics{});Metrics(d)->aivBlocks=cores;
+        hep::PrepareReduction(d.config,m,w,false);
+    }
+    Barrier(d);if(m.state->error==hep::DeviceTimeout) return;
+    hep::ReduceWire(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.input),a.weighted!=0,false,core,cores);
+    Barrier(d);
+    if(core==0) {
+        hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
+        if(Exchange(d,epoch,dispatchEpoch)) hep::PrepareReduction(d.config,m,w,true);
+    }
+    Barrier(d);if(m.state->error==hep::DeviceTimeout) return;
+    hep::ReduceWire(d.config,m,w,nullptr,false,true,core,cores);
+    Barrier(d);
+    if(core==0) {
+        hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
+        if(Exchange(d,epoch,dispatchEpoch)) hep::PrepareFinal(d.config,m,w);
+    }
+    Barrier(d);if(m.state->error==hep::DeviceTimeout) return;
+    hep::ReduceFinal(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.output),core,cores);
+    Barrier(d);
 }
-extern "C" void hep_dispatch_fused_launch(void* stream, hep::Device d, hep::DispatchArgs a, uint64_t epoch) {
-    DispatchKernel<<<1,nullptr,stream>>>(d,a,epoch);
+extern "C" void hep_dispatch_fused_launch(void* stream,hep::Device d,hep::DispatchArgs a,uint64_t epoch) {
+    DispatchKernel<<<d.dispatchCores,nullptr,stream>>>(d,a,epoch);
 }
-extern "C" void hep_combine_fused_launch(void* stream, hep::Device d, hep::CombineArgs a, uint64_t epoch) {
-    CombineKernel<<<1,nullptr,stream>>>(d,a,epoch);
+extern "C" void hep_combine_fused_launch(void* stream,hep::Device d,hep::CombineArgs a,uint64_t epoch) {
+    CombineKernel<<<d.combineCores,nullptr,stream>>>(d,a,epoch);
 }

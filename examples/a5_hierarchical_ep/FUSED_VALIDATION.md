@@ -27,7 +27,7 @@ bash build.sh 2>&1 | tee logs/build_fused_cann93.log
 
 不强制安装 9.2.0，不混用它的头文件或二进制。保存 `bisheng --version`、torch/torch_npu 版本、实际 CANN 路径、driver 版本和 git SHA。先检查卡空闲；不能仅凭 rc=7 就断定资源被其他程序占用。
 
-必须出现 `STAGE_POLICY_PASS`、`CPU_SUITE PASS`、`ABI_CHECK PASS`、`BUILD PASS`；安装了 CPU torch 时还应有 `TORCH_BF16_ORACLE_PASS`。CPU 默认覆盖 BF16/BF16、MXFP8/BF16 与 EP32 语义。FP32 API 保留，只有主动设置 `HEP_TEST_LEGACY_FP32=1` 才增加其离线回归。
+必须出现 `COUNT_CACHE_PASS`、`PARALLEL_SUITE_PASS`、`STAGE_POLICY_PASS`、`CPU_SUITE PASS`、`ABI_CHECK PASS`、`BUILD PASS`；安装了 CPU torch 时还应有 `TORCH_BF16_ORACLE_PASS`。CPU 默认覆盖 BF16/BF16、MXFP8/BF16 与 EP32 语义。FP32 API 保留，只有主动设置 `HEP_TEST_LEGACY_FP32=1` 才增加其离线回归。
 
 编译通过没有实际执行 CCU 注册程序。下面的第 2 步是必需的。
 
@@ -75,7 +75,7 @@ bash run_ep8_dtypes.sh --dies "$DIE_MAP"
 - H=5120、K=6 的目标宽度；
 - MXFP8 预量化输入，H=65 的尾部 scale 和 H=5120；默认 MXFP8 用官方 device quantization。
 
-要求最终 `EP8_DTYPE_SUITE_PASS`。每份 100 轮日志应有 800 个 `HEP_ITER_PASS`，每 rank 的 epoch 为 0..99。新版 sequence 是每轮 Dispatch +4、Combine +4；第 100 轮最终为 800，不再用旧版 2800 当判据。
+要求最终 `EP8_DTYPE_SUITE_PASS`。每份 100 轮日志应有 800 个 `HEP_ITER_PASS`，每 rank 的 epoch 为 0..99。默认 sequence 是每轮 Dispatch +4、Combine +3；第 100 轮最终为 700。使用 `--no-reuse-counts` 时 Combine +4，最终为 800；两种模式都应有 800 条逐 rank PASS。不要用旧版 2800 当判据。
 
 测试逐字节比较 FP8 payload、E8M0 scale 和 expert ID 的对应关系；BF16 Combine 与独立分层舍入参考比较，容差 rtol=0.008、atol=0.015625。参考生成和 Gloo 交换只属于测试，不参与算子 planning。
 
@@ -85,10 +85,32 @@ bash run_ep8_dtypes.sh --dies "$DIE_MAP"
 |---|---|---|
 | `plan_calls` | 1 | 1 |
 | `plan_phase`（0 起始） | 1 | 2 |
-| `metadata_rounds` / `payload_rounds` | 2 / 2 | 2 / 2 |
+| `metadata_rounds` / `payload_rounds` | 2 / 2 | 1 / 2（关闭复用为 2 / 2） |
+| `count_rounds` / `control_rounds` | 2 / 0 | 0 / 1（关闭复用为 2 / 0） |
+| `cached_phases` | 0 | 2（关闭复用为 0） |
+| `aiv_blocks` | `--dispatch-aiv` | `--combine-aiv` |
 | 可以非零的 `relay_bytes[4]` | 仅 index 1 | 仅 index 2 |
 
 测试已有这些断言。group-size=1 没有非 self 的节点内分发/汇集，因此不要求产生 alternate 流量；脚本会为此项移除 `--require-multipath`。EP8 逻辑分组不是物理 EP32 跨机证明。
+
+## 3a. 计数复用与 AIV 档位正确性
+
+```bash
+bash run_ep8_aiv.sh --dies "$DIE_MAP"
+```
+
+默认遍历 1/2/4/8/16 核，MXFP8/BF16 与 BF16/BF16，计数复用开/关，H=65/5120；每项六轮交替路由。每档另测非法 rank、容量不足和 Combine 单 rank 非法背景预算的全 rank 错误传播。要求 `EP8_AIV_SUITE_PASS`。最后一种错误发生在有效 Dispatch 之后，用于检查缓存模式仍交换最新控制信息。CPU `COUNT_CACHE_PASS` 另覆盖代际不符和计数不符。
+
+可先用 `AIV_TIERS="1 4 8" bash run_ep8_aiv.sh --dies "$DIE_MAP"` 缩短试跑，但完整验收保留全部档位。脚本控制 dtype、宽度、迭代数和核数，不再额外传这些选项。某档超过实际 Vector 核数应明确报错，不静默缩减。
+
+验证独立配置和长轮次：
+
+```bash
+bash run_ep8_dtypes.sh --dies "$DIE_MAP" --dispatch-aiv 4 --combine-aiv 8
+bash run_ep8_dtypes.sh --dies "$DIE_MAP" --dispatch-aiv 4 --combine-aiv 8 --no-reuse-counts
+```
+
+日志应显示两方向实际 `aiv_blocks`、计数/控制轮次、缓存阶段和 sequence 与上表一致。`metadata_sent_bytes` 只计发往其他 rank 的 metadata payload，不含地址/通知握手：EP32 每 rank 的 Dispatch 为 19840B；Combine 缓存模式为 1984B，关闭复用为 19840B。复用的是记录数量，偏移按 BF16 Combine 重新计算；helper 和 L1 预算每次重新规划。
 
 ## 4. 真正的 direct + helper / L1 与预算验证
 
@@ -152,7 +174,24 @@ ACL events 由 C API 直接记录在 AIV caller stream 上，最终 AIV 已等�
 
 另用现场 `msprof` 对低迭代次数的微基准采样，确认每个 C API 算子实际为一个 DispatchKernel/CombineKernel 加一个 CCU 执行，热路径没有 HCCL AllGather、逐 peer SubmitKernel/WaitKernel。不要仅凭 `HEP_EXECUTION_PROFILE` 静态标记宣称 trace 已验证。不同 profiler 版本的启动方式以现场工具为准。
 
-比较 MoonEP/原生算子时，必须固定路由、dtype、scale、容量、权重、归并精度规则及计时边界。测试框架里的 CPU reference 与 Gloo 不计入算子时间。报告模拟收益与实测收益时分开列出；单 AIV pack 的逐行复制、两轮 metadata、阶段屏障可能仍主导时延。
+比较 MoonEP/原生算子时，必须固定路由、dtype、scale、容量、权重、归并精度规则及计时边界。测试框架里的 CPU reference 与 Gloo 不计入算子时间。报告模拟收益与实测收益时分开列出；单核描述符准备、标量复制/归并、Dispatch 两轮计数及多核/阶段屏障仍可能主导时延。
+
+## 6a. 计数开关与 AIV 核数性能对照
+
+第 3a 步通过后，在同一路由、负载和拓扑上运行：
+
+```bash
+bash benchmark_aiv_sweep.sh --dies "$DIE_MAP" --group-size 8 \
+  --tokens 64 --width 5120 --topk 6 --pattern spread \
+  --manifest logs/topology_ep8/peer_plan.tsv --enable-l1 --require-multipath \
+  --warmup 10 --iterations 100
+```
+
+默认两种 dtype、1/2/4/8/16 核对称配置、计数复用开/关，每项各自执行 direct/multipath ABBA。默认创建独立日志目录，保留 JSON、日志及 `summary.csv`；必须看到 `HEP_AIV_BENCH_COMPLETE`。可用 `AIV_TIERS="1 4 8" DISPATCH_DTYPES=mxfp8` 缩短试跑。不要将不同 tokens/pattern/topology 的结果放在同一 LOG_DIR。
+
+CSV 分别比较：同 policy/计数模式的 1 核基线（`aiv1_pair_reduction_pct`）、同核数/policy 的关闭计数复用基线（`reuse_combine_reduction_pct`）、同核数/计数模式的 direct 基线（`multipath_pair_reduction_pct`）。数值为 ABBA 两次 P50 的均值所算的降幅，负数原样保留；缺少基线留空。三列不能直接相加。
+
+tokens=8/64/256、spread/hot/local 分别运行独立目录；hot/local 或高背景预算不强制 alternate。先从对称扫描选候选档，再用 `benchmark_fused.py --dispatch-aiv 4 --combine-aiv 8 ... --output ...` 等独立配置微调，不能仅用单个负载选全局默认值。结合 msprof 检查实际 block 数和同步开销；更多核可能反而变慢。
 
 ## 7. 无跨机环境时可完成的 EP32 检查
 
@@ -183,6 +222,8 @@ python3 merge_manifests.py node0.tsv node1.tsv node2.tsv node3.tsv --output ep32
 ```
 
 四台放置相同的 ep32.tsv。上述命令移除 `--direct-only`，追加 `--manifest /绝对路径/ep32.tsv --enable-l1 --require-multipath`，再以 iterations=100、目标 H=5120 验证。BF16/BF16 重复，错误注入和高背景预算重复。需要 32×100 个逐轮 PASS、正确的分流阶段与 sequence、真实跨机首副本/返回的数据校验。
+
+上述 EP32 功能测试还应追加 `--dispatch-aiv 4 --combine-aiv 8`，并与 `--no-reuse-counts` 对照。核数不改变 EP size。
 
 最后用相同四节点 torchrun 参数运行 `benchmark_fused.py --group-size 8 --ranks-per-node 8 ...`。实际 CCU 图资源和跨机时延必须现场确认；单机 EP8 通过不能替代本步。若跨机基础链路不是当前后端支持的 UB_CTP，保留失败诊断，不伪造跨机候选或静默回退到另一种通信实现。
 
