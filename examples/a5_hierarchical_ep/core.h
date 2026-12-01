@@ -24,6 +24,11 @@ struct Metrics {
     uint64_t countRounds, controlRounds, cachedPhases, metadataSentBytes, aivBlocks;
 };
 enum Command : uint64_t { FullCounts, ControlOnly, PayloadOnly };
+// Transport sequencing is operator-static, never a routing/planner decision.
+// Both the AIV producer and registered CCU program use this phase contract.
+HEP_FN uint64_t TransportCommand(bool cachedCombine,uint32_t phase) {
+    return !cachedCombine?FullCounts:phase==0?ControlOnly:PayloadOnly;
+}
 enum DType : uint32_t { Fp32 = 0, Bf16 = 1, Fp8E4m3 = 2 };
 struct Config {
     uint32_t rank, world, tokens, width, topk, capacity, maxPaths, resources;

@@ -1,3 +1,13 @@
+# 首阶段握手固定化（2026-12-01）
+
+新增现场证据（用户提供）：`c385e2c` 双卡 BF16，100K/1M 的有效复测均出现 rank 0 phase=0/expected=1/step=4/peer=1/seen_epoch=1，rank 1 phase=0/expected=2/step=12/peer=0/seen_epoch=1。100K 复用开关结果相同。1M/no-reuse 被占卡、普通 no-reuse 被误杀的用例不作为有效证据。普通运行的 wrapper 退出 0 也不能覆盖日志中的 507046。
+
+核对范围：本机 CANN 9.2 的 SDK 头文件/库；另只读查看上游 HCOMM 源码 `603f6e1bf0d3fc0657e983163e5fa77ae1abcddc` 的 IfBegin/IfEnd/FlushClosablePendingIfs。上游版本不等同现场 9.3；不能仅凭宏静态标签重复就断定分支生成错误，关闭的 pending 上下文会移除。没有直接复现现场设备执行。
+
+候选修正：握手程序在注册时分为 FullCounts 和 CachedCombine 两种固定阶段布局，移除运行时 command 对 metadata/gate 的条件分支；各程序单独注册，共用且复查 XN/CKE 地址，算子每次仍只启动一个 CCU。AIV 流量规划与 helper 选择保持设备侧。文档第 2c 步规定上卡复测顺序。此提交不宣称根因已证实或硬件已恢复。
+
+离线结果：无卡 cam_lyw_92 / CANN 9.2 完整 build.sh 通过，含 CPU routing、并行/计数/通知模型、BF16 oracle、AIV/Host 编译和 ABI 加载；日志 `/home/liuyuanwen/profiling/hep-fused-build/build_static_profiles.log`。Python 与文档 Shell 语法检查通过。尚未执行两个固定 CCU 程序的硬件注册/启动，不把编译证据当成上机通过。
+
 # 流同步超时定位版本（2026-12-01）
 
 现场报告 `17573cc` 已通过 CCU 注册，双卡/EP8 BF16 在同步时返回 507046。现有反馈没有足够证据锁定运行阶段。源码核对表明 PayloadOnly 仍在 Exchange 末尾发一次 gate，CCU 对应只等一次；不能按“缺少 Signal”直接修改协议。

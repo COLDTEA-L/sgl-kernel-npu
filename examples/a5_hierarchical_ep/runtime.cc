@@ -43,21 +43,23 @@ struct KernelConfig {
     CcuVariableHandle variables;
     CcuEventHandle gate;
     CcuVariableHandle traceVariables;
+    bool cachedCombine;
     uint64_t token, arena;
     hep::Config config;
     hep::Layout layout;
     const std::vector<Peer>* peers;
     const std::vector<uint64_t>* arenasAndTokens;
 };
-// One compiled transport program serves both operators. It does not perform
-// planning: the two specialized AIV kernels publish their own phase commands.
+// Two static transport profiles share this builder. Each invocation launches
+// only one profile. They fix metadata/gate sequencing at registration; runtime
+// routing, byte counts and helper choices still come from the AIV via XN.
 // All independent writes are issued before waiting on any peer's completion.
 CcuResult TransferBatch(CcuKernelArg opaque) {
     const auto& k=*static_cast<const KernelConfig*>(opaque);
     const auto c=k.config;
     ccu::Event gate(k.gate);
     ccu::Variable epoch(k.variables,hep::Epoch),done(k.variables,hep::Done);
-    ccu::Variable mode(k.variables,hep::CommandMode),errorStatus(k.variables,hep::ErrorStatus);
+    ccu::Variable errorStatus(k.variables,hep::ErrorStatus);
     std::unique_ptr<ccu::Variable> traceProgress,traceEpoch;
     if(k.traceVariables) {
         traceProgress=std::make_unique<ccu::Variable>(k.traceVariables,0);
@@ -69,7 +71,7 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
     };
     auto sawEpoch=[&] {if(traceEpoch) *traceEpoch=epoch;};
     mark(0,1);
-    ccu::Variable command,failed,token,metaBytes;
+    ccu::Variable failed,token,metaBytes;
     token=k.token; metaBytes=hep::CountPitch(c)*8ULL;
     ccu::LocalAddr metadataSource;
     metadataSource.addr=k.arena+k.layout.counts; metadataSource.token=token;
@@ -97,24 +99,22 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
         mark(phase,2);
         EMIT(ccu::EventWait(gate));
         sawEpoch();mark(phase,3);
-        command=mode; // stable snapshot: AIV can change mapped mode after Done
-        CCU_IF(command != hep::PayloadOnly) {
+        // Host-side builder condition: no runtime branch may skip a rendezvous.
+        const auto command=hep::TransportCommand(k.cachedCombine,phase);
+        if(command != hep::PayloadOnly) {
             for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
                 EMIT(ccu::NotifyRecord(k.peers->at(p).channels[0],readyNotify));
             for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
                 mark(phase,4,p);
                 EMIT(ccu::NotifyWait(k.peers->at(p).channels[0],readyNotify));
             }
-            metadataSource.addr=k.arena+k.layout.control;metaBytes=64;
-            CCU_IF(command == hep::FullCounts) {
-                metadataSource.addr=k.arena+k.layout.counts;metaBytes=hep::CountPitch(c)*8ULL;
-            }
+            const bool full=command==hep::FullCounts;
+            const uint64_t rowBytes=full?hep::CountPitch(c)*8ULL:64;
+            metadataSource.addr=k.arena+(full?k.layout.counts:k.layout.control);
+            metaBytes=rowBytes;
             for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
                 auto& v=*slots[p];
-                v.dst.addr=k.arenasAndTokens->at(2*p)+k.layout.controlMatrix+uint64_t(c.rank)*64;
-                CCU_IF(command == hep::FullCounts) {
-                    v.dst.addr=k.arenasAndTokens->at(2*p)+k.layout.matrix+uint64_t(c.rank)*hep::CountPitch(c)*8;
-                }
+                v.dst.addr=k.arenasAndTokens->at(2*p)+(full?k.layout.matrix:k.layout.controlMatrix)+uint64_t(c.rank)*rowBytes;
                 v.dst.token=k.arenasAndTokens->at(2*p+1);
                 mark(phase,5,p);
                 EMIT(ccu::Write(k.peers->at(p).channels[0],v.dst,metadataSource,metaBytes,v.directDone));
@@ -287,7 +287,7 @@ struct Runtime {
     ThreadHandle thread=0;
     aclrtStream routeStream=nullptr, spareStream=nullptr, setupStream=nullptr, callerStream=nullptr;
     std::vector<Peer> peers;
-    CcuKernelHandle batchKernel=0;
+    CcuKernelHandle fullCountsKernel=0,cachedCombineKernel=0;
     std::vector<uint64_t> xnAddresses;
     uint64_t token=0, sequence=0;
     int32_t deviceId=-1;
@@ -499,19 +499,33 @@ struct Runtime {
             CHECK(HcommCcuVariableAlloc(instance,die,2,&traceVariables));
             for(uint32_t i=0;i<2;++i) CHECK(HcommCcuVariableGetAddr(traceVariables,i,&device.traceXn[i]));
         }
-        KernelConfig config{variables,gate,traceVariables,token,device.arena,c,device.layout,&peers,&addresses};
-        const void* args[]={&config};
-        CHECK(HcommCcuKernelRegisterStart(instance));
-        CHECK(HcommCcuKernelRegister(instance,die,"HierarchicalEpBatchV2",
-            reinterpret_cast<const void*>(TransferBatch),args,1,&batchKernel));
-        CHECK(HcommCcuKernelRegisterEnd(instance));
-        uint32_t count=0;CHECK(HcommCcuGetTaskArgsNum(batchKernel,&count));
-        Require(count==0,"dynamic plan must come from XN");
+        for(bool cached:{false,true}) {
+            KernelConfig config{variables,gate,traceVariables,cached,token,device.arena,c,device.layout,&peers,&addresses};
+            const void* args[]={&config};
+            auto* handle=cached?&cachedCombineKernel:&fullCountsKernel;
+            // Separate register rounds retain the previously validated SDK limit.
+            CHECK(HcommCcuKernelRegisterStart(instance));
+            CHECK(HcommCcuKernelRegister(instance,die,cached?"HierarchicalEpCachedCombine":"HierarchicalEpFullCounts",
+                reinterpret_cast<const void*>(TransferBatch),args,1,handle));
+            CHECK(HcommCcuKernelRegisterEnd(instance));
+            uint32_t count=0;CHECK(HcommCcuGetTaskArgsNum(*handle,&count));
+            Require(count==0,"dynamic plan must come from XN");
+        }
+        for(uint32_t i=0;i<hep::XnCount;++i) {
+            uint64_t address=0;CHECK(HcommCcuVariableGetAddr(variables,i,&address));
+            Require(address==device.xn[i],"shared control XN mapping changed during registration");
+        }
+        uint64_t gateAddress=0;CHECK(HcommCcuEventGetAddr(gate,0,&gateAddress));
+        Require(gateAddress==device.gate,"shared CKE mapping changed during registration");
+        if(device.debugWaitPolls) for(uint32_t i=0;i<2;++i) {
+            uint64_t address=0;CHECK(HcommCcuVariableGetAddr(traceVariables,i,&address));
+            Require(address==device.traceXn[i],"debug XN mapping changed during registration");
+        }
         for(uint32_t i=0;i<xnAddresses.size();++i) {
             uint64_t address=0;CHECK(HcommCcuVariableGetAddr(variables,hep::XnCount+i,&address));
             Require(address==xnAddresses[i],"XN mapping changed during registration");
         }
-        std::printf("HEP_REGISTER_PASS rank=%u kernels=1 die=%u shared_mapping_stable=1 command_variables=%u notify_slots_used=%u address_error_mask=%u\n",
+        std::printf("HEP_REGISTER_PASS rank=%u kernels=2 die=%u shared_mapping_stable=1 command_variables=%u notify_slots_used=%u address_error_mask=%u static_profiles=1\n",
             c.rank,die,variablesCount,hep::channel::SlotsUsed,unsigned(hep::channel::AddressAndErrorMask));
         std::printf("HEP_EXECUTION_PROFILE rank=%u mode=fused aiv_launches=1 ccu_launches=1 runtime_hccl_calls=0 planning_stages=1 configurable_aiv=1 count_reuse_available=1\n",c.rank);
         std::fflush(stdout);
@@ -599,7 +613,7 @@ extern "C" int hep_dispatch_v2(void* handle,void* stream,const void* hidden,cons
         reinterpret_cast<uint64_t>(output),reinterpret_cast<uint64_t>(ids),reinterpret_cast<uint64_t>(count),
         reinterpret_cast<uint64_t>(scales),reinterpret_cast<uint64_t>(outputScales)};
     Require(r.sequence<=UINT64_MAX-4,"sequence exhausted; recreate runtime");
-    CHECK(HcommCcuKernelLaunch(r.thread,r.batchKernel,nullptr,0));
+    CHECK(HcommCcuKernelLaunch(r.thread,r.fullCountsKernel,nullptr,0));
     hep_dispatch_fused_launch(stream,r.device,args,r.sequence);
     r.sequence+=4;
     r.dispatched=true;
@@ -615,7 +629,7 @@ extern "C" int hep_combine(void* handle,void* stream,const void* output,const vo
         reinterpret_cast<uint64_t>(combined),weighted};
     const uint64_t steps=r.device.reuseCounts?3:4;
     Require(r.sequence<=UINT64_MAX-steps,"sequence exhausted; recreate runtime");
-    CHECK(HcommCcuKernelLaunch(r.thread,r.batchKernel,nullptr,0));
+    CHECK(HcommCcuKernelLaunch(r.thread,r.device.reuseCounts?r.cachedCombineKernel:r.fullCountsKernel,nullptr,0));
     hep_combine_fused_launch(stream,r.device,args,r.sequence);
     r.sequence+=steps;
     r.dispatched=false;

@@ -97,8 +97,7 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
     auto m=GetMemory(d);const auto c=d.config;
     const bool combine=m.state->phase>=hep::CombinePrimary;
     const bool reuse=combine&&d.reuseCounts;
-    const uint64_t mode=!reuse?hep::FullCounts:
-        m.state->phase==hep::CombinePrimary?hep::ControlOnly:hep::PayloadOnly;
+    const uint64_t mode=hep::TransportCommand(reuse,uint32_t(m.state->phase)%2);
     if(reuse) {
         hep::RestoreCounts(c,m,CountCache(d,m.state->phase==hep::CombinePrimary?1:0),*CacheEpoch(d),dispatchEpoch);
         ++Metrics(d)->cachedPhases;

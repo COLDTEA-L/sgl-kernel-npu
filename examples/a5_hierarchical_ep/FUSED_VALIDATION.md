@@ -52,13 +52,13 @@ timeout --kill-after=10s 600s torchrun --standalone --nproc_per_node=8 test_dist
 
 ```text
 HEP_CATALOG_VERIFIED ... reciprocal_eids=1
-HEP_REGISTER_PASS ... kernels=1 ... shared_mapping_stable=1 ... notify_slots_used=4 address_error_mask=3
+HEP_REGISTER_PASS ... kernels=2 ... shared_mapping_stable=1 ... notify_slots_used=4 address_error_mask=3 static_profiles=1
 HEP_EXECUTION_PROFILE ... aiv_launches=1 ccu_launches=1 runtime_hccl_calls=0
 HEP_ITER_PASS ...
 HEP_DISTRIBUTED_PASS world=8 ...
 ```
 
-现在每 rank 只注册一个共享字节传输程序，不再是 7 个 peer kernel。若失败，记录失败的具体 API、rank、die、world、path 数；不要套用旧版“第 3 个 kernel 注册失败”的解释。
+现在每 rank 注册两个固定握手程序（FullCounts / CachedCombine），每次算子只启动一个；注册次数与 peer 数无关。若失败，记录失败的具体 API、rank、die、world、path 数；不要套用旧版“第 3 个 kernel 注册失败”的解释。
 
 可另用现场已验证的设备可见性设置选择物理卡 0、4，并用 `--dies 0,1` 测不同本地 die。不能在物理卡 0、1 上仅改参数冒充这一测试。
 
@@ -147,6 +147,20 @@ status=${PIPESTATUS[0]}; echo "debug_reuse_on exit=$status"
 快照是诊断采样，并非原子执行轨迹；应合并所有 rank 的阶段、peer 和多次复测判断。若仍只有 507046、没有 `HEP_WAIT_TRACE`，保留完整日志，不声称定位完成：可能尚未进入 Await、AIV 无法退出、读取诊断失败或预算仍过长。
 
 发生诊断超时后不调用 close、不继续复用 communicator；结束该组进程后再启动下一例，外层 timeout 负责兜底。这不是错误恢复机制。诊断改变时序，**性能测试必须 unset HEP_DEBUG_WAIT_POLLS 并关闭 --trace-progress**。双卡定位后再扩到八卡，按实际 dies 重复；功能通过后再继续第 2a/3a 步。
+
+### 2c. 固定握手程序版本的现场复测
+
+`c385e2c` 已取得稳定 step 4 / step 12 快照，不必继续补齐旧版本被占卡打断的 1M/no-reuse 用例。拉取本轮更新后按第 1 步原地重编译，确认注册标记 `kernels=2 ... static_profiles=1`。这不是每次下发两个 CCU：Dispatch 启动 FullCounts，Combine 按配置启动 CachedCombine 或 FullCounts，各一次。
+
+卡空闲时，先重复第 2b 步的双卡 BF16、1/1 核、单轮、direct-only、正常/诊断命令：
+
+1. 正常模式先跑复用开、关，保存 Host progress 和退出码。
+2. 若仍超时，再运行 100K 的诊断模式；若取得快照，用 1M 复核，并收集两个 rank 的完整日志。
+3. 如果单轮通过，关闭诊断，在双卡两种复用模式各跑 100 轮，再扩展到第 2 步 EP8、第 2a 步错误传播/100 轮、第 3a 步目标 dtype 与核数档位。通过前不做性能测试。
+
+在固定握手的 Dispatch 中，metadata ready、写入、双方完成、Done、payload gate 是无条件顺序；入口不读取 command XN 来跳过 metadata。若仍有 rank 0 step 4、rank 1 step 12 且 seen_epoch=1 的组合，不能直接解释为普通 ready 丢失，应继续核查实际执行、XN 可见性/映射及通知；不要增加 gate、改变 mask 或随意延长超时来掩盖现象。
+
+新版本保留四通知槽、组合 mask=3、计数缓存校验和错误传播。CPU/编译通过不等于现场超时已解决。第 2b 的 `command` 字段仍是 AIV 当前发布值，`ccu_phase/step/seen_epoch` 是采样；完整解释要结合所有 rank 及正在执行的固定程序。
 
 ## 3. 目标 dtype 完整功能与 100 轮复用
 

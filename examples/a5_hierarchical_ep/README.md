@@ -22,7 +22,7 @@ Combine 专用 AIV：
 
 方括号中的步骤是 device 内部握手，不是额外 kernel 启动。多路径只在 Dispatch 阶段 2 / Combine 阶段 1 使用。`--direct-only` 使用同一个融合执行器，只关闭候选搜索和 alternate payload，作为公平的成本对照。
 
-两个 AIV 入口有各自的 pack/归并顺序；共用编译内联函数，以及一个预注册的 CCU 两阶段字节传输程序。这种代码/资源复用不会增加算子调用或 Host 下发。
+两个 AIV 入口有各自的 pack/归并顺序；共用编译内联函数，以及同一 CCU 字节传输构建函数。初始化注册两个固定握手程序，运行时每个算子只启动其中一个。这种代码/资源复用不会增加算子调用或 Host 下发。
 
 ## AIV / CCU 协议
 
@@ -90,3 +90,16 @@ Python 构造参数：`dispatch_aiv=1, combine_aiv=1, reuse_counts=True`。两�
 注册通过并不证明运行时握手通过。`17573cc` 的现场反馈是双卡/EP8 BF16 流同步超时，尚未确认根因。“PayloadOnly 没有 Signal”的解释遗漏了 Exchange 末尾无条件发布 payload gate；该模式的一次 Signal 对应 CCU 阶段入口的一次 Wait。0 条 HEP_ITER_PASS 只说明没有完整迭代通过，不能区分 Dispatch 与 Combine。
 
 新增 `--trace-progress` 主机边界日志，以及可选 `HEP_DEBUG_WAIT_POLLS` 的 AIV 有界等待和 CCU 阶段快照。诊断默认关闭；不改正常协议的 gate 数、epoch 数或下发次数。诊断超时后必须结束进程，不复用句柄。运行方法和字段解释见 [FUSED_VALIDATION 第 2b 步](FUSED_VALIDATION.md#2b-已注册但流同步超时先定位不能按-pass-行数猜阶段)。当前是定位版本，不宣称修复了现场超时。
+
+## 首阶段等待异常：固定握手程序版本
+
+现场 `c385e2c` 在 100K/1M 轮询下重复观察到 rank 0 停 ready（step 4、expected=1），rank 1 停地址/错误等待（step 12、expected=2、seen_epoch=1）。这些证据将异常缩小到首次 Dispatch，但不能证明 ready 丢失：正常 metadata 流程还要求对端 metadata 完成后才能发布 Done。快照 `command` 是 AIV 当前写入值，不是 CCU 锁存命令，不能据此断言 rank 1 在入口选择了 PayloadOnly。
+
+本轮移除控制握手次数的运行时 CCU 命令分支，注册两个固定程序：
+
+- `HierarchicalEpFullCounts`：两个阶段都固定计数交换→payload。供 Dispatch 和关闭缓存的 Combine 使用。
+- `HierarchicalEpCachedCombine`：第一阶段固定 64B 控制交换→payload；第二阶段固定仅 payload。
+
+两程序各自单独 RegisterStart/End，共用预约的 XN/CKE 和通道，注册后检查公共控制 XN、peer XN、CKE 及诊断 XN 的地址稳定。`kernels=2 static_profiles=1` 表示初始化程序数，**每次算子仍只有 1 AIV + 1 CCU 启动**。正常 sequence 仍为一对算子 7，关闭缓存为 8。Host 只根据算子种类和初始化配置选择固定握手程序，不收集运行时流量，不替 AIV 选 helper。命令 XN 留作诊断，CCU 不再用它决定是否等待 metadata/payload gate。
+
+这是针对异常阶段推进的候选修正和简化，未证明它就是现场根因；注册、数值及等待是否恢复需按 FUSED_VALIDATION 第 2c 步上卡确认。
