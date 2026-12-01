@@ -226,3 +226,14 @@ python3 merge_manifests.py node0.tsv node1.tsv node2.tsv node3.tsv --output ep32
 日志关键点：`HEP_ARENA`→`HEP_CHANNEL_ACQUIRE`→`HEP_CREATE_PASS`→`HEP_ITER_PASS`→最终 PASS。设备状态 error：0 正常、1 非法路由、2 容量不足、3 非法记录、4 等待 CCU 超时。初始化失败或通信超时后终止本次所有 rank 并重新启动进程；不要在部分失败的通信域继续测试。发生 AIV 超时后不会继续覆盖尚未完成的 XN 计划。
 
 排查时保留：完整 stdout/stderr、所用 git 提交、CANN/驱动版本、rank→节点/物理设备/IO die 映射、manifest 与 topology.json、各 rank 状态，以及 HCCL/device 日志。外层 timeout 是兜底，遇到 timeout 不算通过。已有用户改动的旧 AllToAll 算子无需替换；本实现全部位于独立目录，通过显式入口调用。
+
+
+### CANN 9.3：链路存在但报 no supported UB_CTP base path
+
+若 `GetLinks` 成功、本 rank 查询 `srcEndpointDesc` 的 die 成功，而查询 `dstEndpointDesc` 返回 `HCCL_E_NOT_FOUND`，不能据此判断链路不存在。此前代码将远端属性在本进程可查询作为选路前提，这是错误限制；旧 EP8 后端只强制检查本端 die，远端属性失败可以仅用于诊断。
+
+修正后的初始化顺序：每个 rank 严格查询自身 graph endpoint 的 die，选择满足本 rank 配置的 L0/L1 路径；随后交换路径目录，要求 A 的 src EID 等于 B 的 dst EID、A 的 dst EID 等于 B 的 src EID；全部一致后输出 `HEP_CATALOG_VERIFIED`，再申请通道。远端 die 的保证来自对端完成的本地检查及双向端点绑定，不是仅信任 `dies[peer]` 配置。relay EID 仍使用经当前机器拓扑工具验证的 manifest。任何本端属性查询错误仍明确失败。
+
+在 `yuanwen_dsk` 的实际 CANN 9.3 环境重新编译后，先复测双卡基础协议，再测混合 dtype 和 EP8。保持现场已验证的 CCU 调度环境；`HcclCommQueryCcuIns rc=7` 属于更早的初始化失败，不能仅凭该返回码区分调度配置与资源占用。卡被其他任务占用时应安排空闲窗口，不将未执行记为通过。
+
+本次修正有本地代码对照和现场探针报告作为依据，构建服务器仍只有无卡 CANN 9.2 容器。`HEP_CATALOG_VERIFIED` 只表示目录校验通过，完整通信仍须到最终数值 PASS 才算通过。

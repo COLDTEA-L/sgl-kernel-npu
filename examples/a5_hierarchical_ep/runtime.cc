@@ -174,7 +174,11 @@ bool OnDie(HcclComm comm, uint32_t src, const Link& link, uint32_t die) {
     uint32_t actual=UINT32_MAX;
     auto rc=HcclRankGraphGetEndpointInfo(comm, src, &link.link.srcEndpointDesc,
         ENDPOINT_ATTR_DIE_ID, sizeof(actual), &actual);
-    return rc == HCCL_SUCCESS && actual == die;
+    if(rc!=HCCL_SUCCESS) {
+        std::fprintf(stderr,"HEP_LOCAL_DIE_QUERY_FAILED rank=%u expected_die=%u rc=%d\n",src,die,int(rc));
+        Check(rc,"local endpoint DIE_ID query");
+    }
+    return actual == die;
 }
 
 struct Runtime {
@@ -262,15 +266,13 @@ struct Runtime {
         for (uint32_t peer=0;peer<c.world;++peer) {
             if(peer==c.rank) continue;
             const auto links=Links(comm,c.rank,peer);
-            auto onDies=[&](const Link& link) {
-                uint32_t remoteDie=UINT32_MAX;
-                auto rc=HcclRankGraphGetEndpointInfo(comm,peer,&link.link.dstEndpointDesc,
-                    ENDPOINT_ATTR_DIE_ID,sizeof(remoteDie),&remoteDie);
-                return OnDie(comm,c.rank,link,dies[c.rank])&&rc==HCCL_SUCCESS&&remoteDie==dies[peer];
-            };
+            // Endpoint attributes need not be resolvable for a remote descriptor in
+            // this process (observed on CANN 9.3). Each peer validates its own
+            // source endpoint. The reciprocal EID checks below bind our dst to
+            // that validated peer src before any channel is acquired.
             const uint32_t baseLayer=nodes[c.rank]==nodes[peer]?0:1;
             auto base=std::find_if(links.begin(),links.end(),[&](const Link& link) {
-                return link.layer==baseLayer && onDies(link);
+                return link.layer==baseLayer && OnDie(comm,c.rank,link,dies[c.rank]);
             });
             Require(base!=links.end(),"no supported UB_CTP base path on selected IO die");
             std::vector<std::pair<Link,hep::Path>> candidates;
@@ -299,7 +301,7 @@ struct Runtime {
                             std::equal(b.begin(),b.end(),base->link.dstEndpointDesc.commAddr.eid),"direct EID binding mismatch");
                 } else if(spec.kind=="l1_graph" && l1) {
                     auto found=std::find_if(links.begin(),links.end(),[&](const Link& link) {
-                        return link.layer==1 && onDies(link) &&
+                        return link.layer==1 && OnDie(comm,c.rank,link,dies[c.rank]) &&
                             std::equal(a.begin(),a.end(),link.link.srcEndpointDesc.commAddr.eid) &&
                             std::equal(b.begin(),b.end(),link.link.dstEndpointDesc.commAddr.eid);
                     });
@@ -324,7 +326,7 @@ struct Runtime {
             if(l1 && baseLayer==0 && std::none_of(candidates.begin(),candidates.end(),
                 [](const auto& candidate){return candidate.second.kind==2;})) {
                 auto found=std::find_if(links.begin(),links.end(),[&](const Link& link) {
-                    return link.layer==1 && onDies(link);
+                    return link.layer==1 && OnDie(comm,c.rank,link,dies[c.rank]);
                 });
                 if(found!=links.end()) candidates.emplace_back(*found,path(true,UINT32_MAX));
             }
@@ -356,6 +358,9 @@ struct Runtime {
                 Require(std::equal(fb.begin(),fb.begin()+16,rb.begin()+16)&&
                         std::equal(fb.begin()+16,fb.end(),rb.begin()),"nonreciprocal endpoint EIDs");
             }
+        std::printf("HEP_CATALOG_VERIFIED rank=%u world=%u local_die=%u reciprocal_eids=1\n",
+                    c.rank,c.world,dies[c.rank]);
+        std::fflush(stdout);
         Upload(device.layout.paths,global.data(),global.size()*sizeof(hep::Path));
         std::vector<ChannelHandle> channels(descriptions.size());
         std::printf("HEP_CHANNEL_ACQUIRE rank=%u channels=%zu\n",c.rank,channels.size());
