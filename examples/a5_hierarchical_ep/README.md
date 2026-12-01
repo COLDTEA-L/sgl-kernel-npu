@@ -30,7 +30,7 @@ Combine 专用 AIV：
 - 需要 metadata 的阶段，AIV 写本地计数行或 64B 控制行、发布 epoch 和 gate；CCU 先互换 ready，保证各 AIV 已 flush 本地行，避免矩阵相邻行共享 cache line 导致覆盖，再批量写远端矩阵行，等待发送和接收完成，写 Done。
 - AIV 读到 Done 后计算偏移/容量；需要多路径的阶段才搜索候选。一次性发布全部 peer 命令并再次通知 CCU。
 - CCU 互换接收地址与错误状态，确认所有 rank 无错误后，发起各 peer 的 direct/alternate Write，再等待完成；发送并等待全部 peer 的 payload completion，才写 Done。
-- 每个控制通道使用独立的 ready / metadata / address / payload / error 通知槽。阶段结束的双向握手完成后复用这些槽。仅基础通道分配通知资源，alternate 通道只搬数据；metadata 和 direct 的本地完成事件顺序复用。
+- 控制通道只使用索引 0–3：ready / metadata / address+error / payload。地址与错误分别写槽 2 的 mask=1、mask=2，接收端一次等待 mask=3，确认两者都到齐才读变量并发送 payload。不能用同一 bit 连续通知两次来计数。阶段结束的双向 payload 握手保护下一阶段的槽位/变量复用。只有基础通道使用通知，alternate 只搬数据；SDK 决定实际通知资源分配，不能把 notifyNum 当作 CCU 可自由扩容的申请量。metadata 和 direct 的本地完成事件顺序复用。
 - Dispatch 消耗 4 个严格递增 epoch；Combine 默认消耗 3 个，一轮共 7 个。关闭计数复用时 Combine 消耗 4 个，一轮共 8 个。payload 为零的 rank 仍参与控制协议。超时后不能继续复用该 communicator，需要结束这一组进程重新启动。
 - AIV 和 CCU 在不同 stream 上运行；不依赖 sleep，不以同 stream 顺序代替 XN/CKE 握手。AIV kernel 退出前等待最终传输完成。
 
@@ -76,3 +76,11 @@ Python 构造参数：`dispatch_aiv=1, combine_aiv=1, reuse_counts=True`。两�
 复用只适用于本 handle 当前一对 Dispatch→Combine 的计数与映射，不跨 batch 使用旧路由。缓存有代际校验，并将 Combine 实际打包记录数与缓存转置逐项比较；不匹配报错。按 Combine dtype 重新计算字节数、偏移和计划，不能沿用 FP8 Dispatch 的字节长度或 helper 选择。第一阶段每 rank 交换最新 TX/RX 背景预算、错误和代际共 64B；第二阶段错误检查并入原有接收地址握手，不独立交换计数。
 
 上机档位正确性见 [FUSED_VALIDATION.md 第 3a 步](FUSED_VALIDATION.md#3a-计数复用与-aiv-档位正确性)，性能扫描见第 6a 步。CPU 等价性不能证明 NPU 多核屏障、缓存可见性或性能收益。
+
+## 通知槽兼容性修复
+
+现场反馈 `354aeb3` 在 CANN 9.3.0 注册 CCU 程序时出现 `GetLocCkeByIndex index[4] size[4]`。源码确实使用了第五个通知槽，这是该版本的协议兼容性回归；编译/ABI 加载不能发现实际建图时的越界。日志只证明现场通道具有四个本地 CKE，不证明所有 SDK/硬件均有相同上限。
+
+[HcclChannelAcquire 官方说明](https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/900/programug/commopdev/hcclopdevapi_07_0054.html)指出 CCU 的通知数量不能由外部配置；该旧版文档的默认数量也不能替代现场可访问索引。[官方 CCU 示例](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/commlib/commopdev/docs/en/comm_op_dev_guide/ccu_comm_op_dev/algo_exec.md)展示了多个变量共享一个 CKE、使用不同 bit，并等待组合 mask 的用法。本版据此压回四槽，保留完整错误控制，不试探增大 notifyNum。
+
+注册成功后应打印 `notify_slots_used=4 address_error_mask=3`；它表示程序使用的槽数和等待掩码，不宣称测得 SDK 实际分配数。现场仍需重新验证注册、双卡/EP8 数值、计数复用开关、错误传播及多轮槽位复用。

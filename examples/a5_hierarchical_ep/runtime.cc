@@ -1,5 +1,6 @@
 #include "api.h"
 #include "device.h"
+#include "channel_protocol.h"
 #include <acl/acl.h>
 #include <hccl/hccl.h>
 #include <hccl/hccl_comm.h>
@@ -78,7 +79,8 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
     for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
         slots[p]=std::make_unique<Slot>(k.variables,p,k.peers->at(p).channels.at(0));
     for(uint32_t phase=0;phase<2;++phase) {
-        const uint32_t readyNotify=0,metaNotify=1,addressNotify=2,payloadNotify=3,errorNotify=4;
+        const uint32_t readyNotify=hep::channel::Ready,metaNotify=hep::channel::Metadata,
+            addressNotify=hep::channel::AddressAndError,payloadNotify=hep::channel::Payload;
         EMIT(ccu::EventWait(gate));
         command=mode; // stable snapshot: AIV can change mapped mode after Done
         CCU_IF(command != hep::PayloadOnly) {
@@ -109,8 +111,8 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
             EMIT(ccu::EventWait(gate));
         }
         for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
-            EMIT(ccu::WriteVariableWithNotify(k.peers->at(p).channels[0],slots[p]->receive,0,addressNotify));
-            EMIT(ccu::WriteVariableWithNotify(k.peers->at(p).channels[0],errorStatus,1,errorNotify));
+            EMIT(ccu::WriteVariableWithNotify(k.peers->at(p).channels[0],slots[p]->receive,0,addressNotify,hep::channel::AddressMask));
+            EMIT(ccu::WriteVariableWithNotify(k.peers->at(p).channels[0],errorStatus,1,addressNotify,hep::channel::ErrorMask));
         }
         // Error control piggybacks on the address handshake, including in the
         // cached Combine return (which has no standalone metadata round).
@@ -120,8 +122,9 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
         for(uint32_t p=0;p<c.world;++p) {
             if(p==c.rank) { CCU_IF(errorStatus != 0) {failed=errorStatus;} }
             else {
-                EMIT(ccu::NotifyWait(k.peers->at(p).channels[0],addressNotify));
-                EMIT(ccu::NotifyWait(k.peers->at(p).channels[0],errorNotify));
+                // One CKE, two distinct bits: addresses and errors may arrive
+                // in either order. Wait for BOTH, including on cached return.
+                EMIT(ccu::NotifyWait(k.peers->at(p).channels[0],addressNotify,hep::channel::AddressAndErrorMask));
                 CCU_IF(slots[p]->remoteError != 0) {failed=slots[p]->remoteError;}
             }
         }
@@ -418,7 +421,9 @@ struct Runtime {
                 std::copy(endpoint.dstEndpointDesc.commAddr.eid,endpoint.dstEndpointDesc.commAddr.eid+16,binding.begin()+16);
                 HcclChannelDesc desc{};
                 CHECK(HcclChannelDescInit(&desc,1));
-                desc.remoteRank=peer;desc.notifyNum=p==0?5:0;
+                // CCU ignores external notify count configuration on some SDKs.
+                // This is our usage hint; never assume it allocates a fifth CKE.
+                desc.remoteRank=peer;desc.notifyNum=p==0?hep::channel::SlotsUsed:0;
                 desc.channelProtocol=candidates[p].first.link.linkAttr.linkProtocol;
                 desc.localEndpoint=candidates[p].first.link.srcEndpointDesc;
                 desc.remoteEndpoint=candidates[p].first.link.dstEndpointDesc;
@@ -473,8 +478,8 @@ struct Runtime {
             uint64_t address=0;CHECK(HcommCcuVariableGetAddr(variables,hep::XnCount+i,&address));
             Require(address==xnAddresses[i],"XN mapping changed during registration");
         }
-        std::printf("HEP_REGISTER_PASS rank=%u kernels=1 die=%u shared_mapping_stable=1 command_variables=%u\n",
-            c.rank,die,variablesCount);
+        std::printf("HEP_REGISTER_PASS rank=%u kernels=1 die=%u shared_mapping_stable=1 command_variables=%u notify_slots_used=%u address_error_mask=%u\n",
+            c.rank,die,variablesCount,hep::channel::SlotsUsed,unsigned(hep::channel::AddressAndErrorMask));
         std::printf("HEP_EXECUTION_PROFILE rank=%u mode=fused aiv_launches=1 ccu_launches=1 runtime_hccl_calls=0 planning_stages=1 configurable_aiv=1 count_reuse_available=1\n",c.rank);
         std::fflush(stdout);
     }

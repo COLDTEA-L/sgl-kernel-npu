@@ -27,7 +27,7 @@ bash build.sh 2>&1 | tee logs/build_fused_cann93.log
 
 不强制安装 9.2.0，不混用它的头文件或二进制。保存 `bisheng --version`、torch/torch_npu 版本、实际 CANN 路径、driver 版本和 git SHA。先检查卡空闲；不能仅凭 rc=7 就断定资源被其他程序占用。
 
-必须出现 `COUNT_CACHE_PASS`、`PARALLEL_SUITE_PASS`、`STAGE_POLICY_PASS`、`CPU_SUITE PASS`、`ABI_CHECK PASS`、`BUILD PASS`；安装了 CPU torch 时还应有 `TORCH_BF16_ORACLE_PASS`。CPU 默认覆盖 BF16/BF16、MXFP8/BF16 与 EP32 语义。FP32 API 保留，只有主动设置 `HEP_TEST_LEGACY_FP32=1` 才增加其离线回归。
+必须出现 `CHANNEL_PROTOCOL_PASS`、`COUNT_CACHE_PASS`、`PARALLEL_SUITE_PASS`、`STAGE_POLICY_PASS`、`CPU_SUITE PASS`、`ABI_CHECK PASS`、`BUILD PASS`；安装了 CPU torch 时还应有 `TORCH_BF16_ORACLE_PASS`。CPU 默认覆盖 BF16/BF16、MXFP8/BF16 与 EP32 语义。FP32 API 保留，只有主动设置 `HEP_TEST_LEGACY_FP32=1` 才增加其离线回归。
 
 编译通过没有实际执行 CCU 注册程序。下面的第 2 步是必需的。
 
@@ -52,7 +52,7 @@ timeout --kill-after=10s 600s torchrun --standalone --nproc_per_node=8 test_dist
 
 ```text
 HEP_CATALOG_VERIFIED ... reciprocal_eids=1
-HEP_REGISTER_PASS ... kernels=1 ... shared_mapping_stable=1
+HEP_REGISTER_PASS ... kernels=1 ... shared_mapping_stable=1 ... notify_slots_used=4 address_error_mask=3
 HEP_EXECUTION_PROFILE ... aiv_launches=1 ccu_launches=1 runtime_hccl_calls=0
 HEP_ITER_PASS ...
 HEP_DISTRIBUTED_PASS world=8 ...
@@ -61,6 +61,31 @@ HEP_DISTRIBUTED_PASS world=8 ...
 现在每 rank 只注册一个共享字节传输程序，不再是 7 个 peer kernel。若失败，记录失败的具体 API、rank、die、world、path 数；不要套用旧版“第 3 个 kernel 注册失败”的解释。
 
 可另用现场已验证的设备可见性设置选择物理卡 0、4，并用 `--dies 0,1` 测不同本地 die。不能在物理卡 0、1 上仅改参数冒充这一测试。
+
+### 2a. 第五个通知槽越界修复的短回归
+
+若上一轮停在 `HcommCcuKernelRegister rc=1`、`GetLocCkeByIndex index[4] size[4]`，先按第 1、2 步重新编译及验证注册。然后在八卡完成以下短回归（每次独立启动进程），通过后再进入第 3a 步全档扫描：
+
+```bash
+set -euo pipefail
+mkdir -p logs/notify_fix
+for cores in 1 4; do
+  for reuse in on off; do
+    flags=()
+    if [[ "$reuse" == off ]]; then flags=(--no-reuse-counts); fi
+    timeout --kill-after=10s 900s torchrun --standalone --nproc_per_node=8 test_distributed.py \
+      --group-size 4 --dies "$DIE_MAP" --dispatch-dtype mxfp8 --combine-dtype bf16 \
+      --dispatch-aiv "$cores" --combine-aiv "$cores" --iterations 100 "${flags[@]}" \
+      2>&1 | tee "logs/notify_fix/aiv${cores}_${reuse}_100.log"
+    timeout --kill-after=10s 600s torchrun --standalone --nproc_per_node=8 test_distributed.py \
+      --group-size 4 --dies "$DIE_MAP" --dispatch-dtype mxfp8 --combine-dtype bf16 \
+      --dispatch-aiv "$cores" --combine-aiv "$cores" --inject combine_background "${flags[@]}" \
+      2>&1 | tee "logs/notify_fix/aiv${cores}_${reuse}_error.log"
+  done
+done
+```
+
+要求每份正常日志有 800 条 `HEP_ITER_PASS`，sequence 最终为 700（on）/800（off）；错误注入打印 `HEP_EXPECTED_ERROR_PASS combine_background`，所有 rank 一致报错且正常退出，不出现 timeout。该用例在有效 Dispatch 后只给 rank 0 非法预算，用于确认错误控制仍然保留。槽 2 的地址/error 使用不同 bit 并一次等待 mask=3，不能只改 notifyNum，也不能删除错误等待。第 3a 步继续覆盖其他错误及核数，性能扫描必须等功能通过后执行。
 
 ## 3. 目标 dtype 完整功能与 100 轮复用
 

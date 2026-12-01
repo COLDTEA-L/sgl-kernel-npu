@@ -1,3 +1,13 @@
+# 四通知槽兼容性修复验证（2026-12-01）
+
+现场报告 `354aeb3` 在 CANN 9.3.0 的四个用例中注册失败：`GetLocCkeByIndex index[4] size[4]`，随后 `HcommCcuKernelRegister rc=1`。这属于用户提供的硬件证据；本机没有 NPU，未独立复现。
+
+源码核对确认该版本访问索引 4。修复为只使用 0–3 四槽，地址与错误在槽 2 上分别使用 mask=1/2，接收端一次等待 mask=3；保留所有 rank 错误汇总及 payload 完成握手。不靠增大 notifyNum，也不删除错误传播。官方 API 说明和组合 mask 示例见 README 的通知槽兼容性章节。
+
+新增 `test_channel_protocol.cc`：以四槽 CPU 模型检查两种变量到达顺序、只到一个变量时不能放行、非零/零错误切换、100 次复用、其他槽隔离，以及相同 bit 的两个通知不能作为计数器。该测试不模拟真实 SDK 注册或 CCU 时序。构建集成 `CHANNEL_PROTOCOL_PASS`；现场验证入口为 FUSED_VALIDATION 第 1、2、2a、3a 步。
+
+已在无卡 `cam_lyw_92` / CANN 9.2 工具链重新执行完整 `build.sh`，`CHANNEL_PROTOCOL_PASS`、`CPU_SUITE PASS`、`PARALLEL_SUITE_PASS`、`TORCH_BF16_ORACLE_PASS`、`ABI_CHECK PASS`、`BUILD PASS` 全部通过；日志为 `/home/liuyuanwen/profiling/hep-fused-build/build_notify_fix.log`。新增通知模型以 ASan/UBSan 运行通过；文档 Shell 命令语法检查通过。**未执行真实 NPU 注册与通知握手，修复版仍需在 yuanwen_dsk / CANN 9.3.0 原地编译并按第 2a 步验收。**
+
 # 融合版验证记录（2026-12-01）
 
 代码变更：Dispatch / Combine 独立融合 AIV 入口；每算子 1 AIV + 1 聚合 CCU 启动；仅 Dispatch 阶段 2 / Combine 阶段 1 搜索多路径；Dispatch 计数通过 CCU 交换；Combine 默认复用两阶段计数转置，第一阶段交换 64B/rank 最新预算和错误，第二阶段错误并入地址握手。新增独立的 1/2/4/8/16 AIV 档位、计数开关、扫描脚本与 CSV 汇总。保留 direct-only、阶段 metrics、预分配 C API 性能脚本。默认 dtype 与验收为 MXFP8/BF16、BF16/BF16。

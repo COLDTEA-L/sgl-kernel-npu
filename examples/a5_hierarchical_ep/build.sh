@@ -7,6 +7,8 @@ g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_core.cc" -o "${outp
 "${output_dir}/test_core" ${HEP_TEST_LEGACY_FP32:+--legacy-fp32}
 g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_parallel.cc" -o "${output_dir}/test_parallel"
 "${output_dir}/test_parallel"
+g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_channel_protocol.cc" -o "${output_dir}/test_channel_protocol"
+"${output_dir}/test_channel_protocol"
 python3 "${source_dir}/test_tools.py"
 if python3 -c 'import torch' >/dev/null 2>&1; then
   g++ -std=c++17 -O2 -fPIC -shared "${source_dir}/test_codec.cc" -o "${output_dir}/libtest_codec.so"
