@@ -52,7 +52,7 @@ timeout --kill-after=10s 600s torchrun --standalone --nproc_per_node=8 test_dist
 
 ```text
 HEP_CATALOG_VERIFIED ... reciprocal_eids=1
-HEP_REGISTER_PASS ... kernels=2 ... shared_mapping_stable=1 ... notify_slots_used=4 address_error_mask=3 static_profiles=1
+HEP_REGISTER_PASS ... kernels=2 ... shared_mapping_stable=1 ... notify_slots_used=4 address_error_mask=3 static_profiles=1 ordered_mmio=1
 HEP_EXECUTION_PROFILE ... aiv_launches=1 ccu_launches=1 runtime_hccl_calls=0
 HEP_ITER_PASS ...
 HEP_DISTRIBUTED_PASS world=8 ...
@@ -161,6 +161,36 @@ status=${PIPESTATUS[0]}; echo "debug_reuse_on exit=$status"
 在固定握手的 Dispatch 中，metadata ready、写入、双方完成、Done、payload gate 是无条件顺序；入口不读取 command XN 来跳过 metadata。若仍有 rank 0 step 4、rank 1 step 12 且 seen_epoch=1 的组合，不能直接解释为普通 ready 丢失，应继续核查实际执行、XN 可见性/映射及通知；不要增加 gate、改变 mask 或随意延长超时来掩盖现象。
 
 新版本保留四通知槽、组合 mask=3、计数缓存校验和错误传播。CPU/编译通过不等于现场超时已解决。第 2b 的 `command` 字段仍是 AIV 当前发布值，`ccu_phase/step/seen_epoch` 是采样；完整解释要结合所有 rank 及正在执行的固定程序。
+
+### 2d. 逐项寄存器发布与本地连续握手验证
+
+适用于 `71fbf55` 的异常快照：AIV phase=0/expected=2，CCU phase=1/step=2/seen_epoch=1。FullCounts 的 phase=1/step=2 应等待第三个 gate，不是第二个；先核查本地 XN/CKE 连续握手，不继续扩到 EP8 或性能扫描。
+
+拉取本轮更新，按第 1 步在 CANN 9.3.0 原地重编译。注册标记新增 `ordered_mmio=1`，表示恢复旧 EP8 的逐个 XN/CKE 写前/写后刷新，不代表硬件验证已通过。
+
+先跑不含 peer 通信的执行探针（初始化仍是正常双卡 communicator/catalog）：
+
+```bash
+mkdir -p logs/ordered_mmio
+set -o pipefail
+HEP_DEBUG_WAIT_POLLS=1000000 timeout --kill-after=10s 120s \
+  torchrun --standalone --nproc_per_node=2 test_distributed.py \
+  --group-size 2 --dies 0,0 --dispatch-dtype bf16 --combine-dtype bf16 \
+  --dispatch-aiv 1 --combine-aiv 1 --mailbox-probe-rounds 4 \
+  2>&1 | tee logs/ordered_mmio/mailbox4.log
+```
+
+必须两个 rank 都有 `HEP_MAILBOX_PROBE_PASS`，`completed=sequence=4`，`sent=echo`，以及 rank 0 的 `HEP_MAILBOX_SUITE_PASS world=2 rounds=4 peer_payload=0`。通过后在独立进程把 rounds 改成 64，日志改为 mailbox64.log，同样检查 completed/sequence=64。
+
+探针的状态布局与普通运行共用八项 ABI：error / echo / sent / completed / phase / relayBytes / relayFlows / sequence。失败时回报 `probe_status`、全部 `HEP_WAIT_TRACE` 及退出码。探针诊断中 step=17 表示等本地 gate，step=18 表示已收到 gate、准备回显并发布 Done；`peer` 字段在这两个 step 下表示探针轮号，不是真实 peer。阶段字段为 0。只打印部分 rank PASS 不算套件通过。
+
+然后在全新进程执行第 2b 的普通双卡 BF16 单轮，分别复用开/关，必须 unset HEP_DEBUG_WAIT_POLLS；若仍失败，再按第 2b 收集诊断快照。不要把本地探针 PASS 当作 peer 协议通过。
+
+- 本地探针失败：优先调查连续 XN/CKE 发布、Done 读取、映射与执行，暂不追查跨卡 ready。
+- 本地探针通过但 Dispatch 失败：提交两类日志，继续定位实际 metadata/payload 或多 peer 控制路径。
+- 双卡单轮通过：继续第 2c 的双卡 100 轮，再执行 EP8 的第 2a/3a。不要跳过 BF16/MXFP8 及计数开关。
+
+每个失败用例必须结束该组进程，不 close 或复用失败 handle；诊断预算不是硬件时限。外层 timeout 用于兜底，退出码 124 仍是失败，不能被 tee 或最后一条 echo 的 0 覆盖。该修正增加了标量缓存维护次数，性能收益必须在正确性通过后重新测量。
 
 ## 3. 目标 dtype 完整功能与 100 轮复用
 

@@ -184,6 +184,28 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
     return CcuResult::CCU_SUCCESS;
 }
 
+struct MailboxProbeConfig {
+    CcuVariableHandle variables,traceVariables;
+    CcuEventHandle gate;
+    uint32_t rounds;
+};
+CcuResult MailboxProbe(CcuKernelArg opaque) {
+    const auto& k=*static_cast<const MailboxProbeConfig*>(opaque);
+    ccu::Event gate(k.gate);
+    ccu::Variable source(k.variables,hep::SourceAddress),echo(k.variables,hep::ReceiveAddress);
+    ccu::Variable epoch(k.variables,hep::Epoch),done(k.variables,hep::Done);
+    ccu::Variable progress(k.traceVariables,0),seen(k.traceVariables,1);
+    for(uint32_t round=1;round<=k.rounds;++round) {
+        progress=(17ULL<<48)|round;
+        EMIT(ccu::EventWait(gate));
+        seen=epoch;
+        progress=(18ULL<<48)|round;
+        echo=source;
+        done=epoch;
+    }
+    return CcuResult::CCU_SUCCESS;
+}
+
 struct Spec {
     uint32_t a, b, srcPhy, dstPhy, srcDie, dstDie, relayPhy;
     std::string kind, srcEid, dstEid;
@@ -291,7 +313,8 @@ struct Runtime {
     std::vector<uint64_t> xnAddresses;
     uint64_t token=0, sequence=0;
     int32_t deviceId=-1;
-    bool dispatched=false;
+    uint32_t localDie=0;
+    bool dispatched=false,probeOnly=false;
     std::mutex mutex;
 
     void* Pointer(uint64_t offset) const { return reinterpret_cast<void*>(device.arena+offset); }
@@ -482,6 +505,7 @@ struct Runtime {
         for(size_t i=0;i<channels.size();++i) peers[owners[i]].channels.push_back(channels[i]);
     }
     void Register(uint32_t die) {
+        localDie=die;
         const auto c=device.config;
         const uint32_t variablesCount=hep::XnCount+c.world*hep::PeerFields;
         CHECK(HcommCcuVariableAlloc(instance,die,variablesCount,&variables));
@@ -525,7 +549,7 @@ struct Runtime {
             uint64_t address=0;CHECK(HcommCcuVariableGetAddr(variables,hep::XnCount+i,&address));
             Require(address==xnAddresses[i],"XN mapping changed during registration");
         }
-        std::printf("HEP_REGISTER_PASS rank=%u kernels=2 die=%u shared_mapping_stable=1 command_variables=%u notify_slots_used=%u address_error_mask=%u static_profiles=1\n",
+        std::printf("HEP_REGISTER_PASS rank=%u kernels=2 die=%u shared_mapping_stable=1 command_variables=%u notify_slots_used=%u address_error_mask=%u static_profiles=1 ordered_mmio=1\n",
             c.rank,die,variablesCount,hep::channel::SlotsUsed,unsigned(hep::channel::AddressAndErrorMask));
         std::printf("HEP_EXECUTION_PROFILE rank=%u mode=fused aiv_launches=1 ccu_launches=1 runtime_hccl_calls=0 planning_stages=1 configurable_aiv=1 count_reuse_available=1\n",c.rank);
         std::fflush(stdout);
@@ -605,6 +629,7 @@ extern "C" int hep_dispatch_v2(void* handle,void* stream,const void* hidden,cons
     API_BEGIN
     Require(handle&&hidden&&ranks&&experts&&weights&&output&&ids&&count,"null dispatch argument");
     auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);r.Bind(stream);
+    Require(!r.probeOnly,"mailbox probe consumes this handle; close it and create a fresh runtime");
     Require(!r.dispatched,"combine must consume the previous dispatch before reuse");
     const bool mx=r.device.config.dispatchType==hep::Fp8E4m3;
     Require(mx?(scales&&outputScales):(!scales&&!outputScales),"MX dispatch requires both input/output scales; unquantized dispatch requires neither");
@@ -766,5 +791,40 @@ extern "C" int hep_execution_metrics_v2(void* handle,uint64_t* output) {
     r.Sync(r.routeStream);
     CHECK(aclrtMemcpy(output,sizeof(hep::Metrics),r.Pointer(r.device.layout.metrics),
         sizeof(hep::Metrics),ACL_MEMCPY_DEVICE_TO_HOST));
+    API_END
+}
+
+extern "C" int hep_mailbox_probe(void* handle,void* stream,uint32_t rounds,uint64_t* status) {
+    API_BEGIN
+    Require(handle&&stream&&status&&rounds>0&&rounds<=64,"invalid mailbox probe argument");
+    auto& r=*static_cast<Runtime*>(handle);
+    {
+        std::lock_guard<std::mutex> lock(r.mutex);r.Bind(stream);
+        Require(r.device.debugWaitPolls>0,"mailbox probe requires HEP_DEBUG_WAIT_POLLS");
+        Require(!r.probeOnly&&!r.dispatched&&r.sequence==0,"mailbox probe requires a fresh handle");
+        r.probeOnly=true;
+        MailboxProbeConfig config{r.variables,r.traceVariables,r.gate,rounds};
+        const void* args[]={&config};CcuKernelHandle kernel=0;
+        CHECK(HcommCcuKernelRegisterStart(r.instance));
+        CHECK(HcommCcuKernelRegister(r.instance,r.localDie,"HierarchicalEpMailboxProbe",
+            reinterpret_cast<const void*>(MailboxProbe),args,1,&kernel));
+        CHECK(HcommCcuKernelRegisterEnd(r.instance));
+        for(uint32_t i=0;i<hep::XnCount;++i) {
+            uint64_t address=0;CHECK(HcommCcuVariableGetAddr(r.variables,i,&address));
+            Require(address==r.device.xn[i],"probe changed control XN mapping");
+        }
+        uint64_t gateAddress=0;CHECK(HcommCcuEventGetAddr(r.gate,0,&gateAddress));
+        Require(gateAddress==r.device.gate,"probe changed gate mapping");
+        for(uint32_t i=0;i<2;++i) {
+            uint64_t address=0;CHECK(HcommCcuVariableGetAddr(r.traceVariables,i,&address));
+            Require(address==r.device.traceXn[i],"probe changed debug XN mapping");
+        }
+        CHECK(HcommCcuKernelLaunch(r.thread,kernel,nullptr,0));
+        hep_mailbox_probe_launch(stream,r.device,rounds);
+    }
+    // The regular diagnostic synchronization prints HEP_WAIT_TRACE before
+    // waiting on a possibly blocked CCU, and fills the same status ABI.
+    if(hep_synchronize(handle,status)) return -1;
+    Require(status[3]==rounds&&status[7]==rounds,"incomplete mailbox probe");
     API_END
 }

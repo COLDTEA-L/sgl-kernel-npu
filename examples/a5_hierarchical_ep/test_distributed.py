@@ -65,6 +65,7 @@ def main():
     p.add_argument("--iterations", type=int, default=6)
     p.add_argument("--dispatch-aiv", type=int, choices=(1, 2, 4, 8, 16), default=1)
     p.add_argument("--combine-aiv", type=int, choices=(1, 2, 4, 8, 16), default=1)
+    p.add_argument("--mailbox-probe-rounds", type=int, default=0, help="1..64 local handshakes, then exit; no Dispatch")
     p.add_argument("--trace-progress", action="store_true", help="print host stage boundaries; no timing claims")
     p.add_argument("--no-reuse-counts", action="store_true", help="re-exchange Combine counts for a matched baseline")
     add_die_arguments(p)
@@ -80,6 +81,8 @@ def main():
     p.add_argument("--direct-only", action="store_true", help="same fused engine with optional paths disabled")
     p.add_argument("--prequantized", action="store_true", help="pass FP8+scale instead of BF16 to the MX dispatch adapter")
     args = p.parse_args()
+    if not 0 <= args.mailbox_probe_rounds <= 64 or (args.mailbox_probe_rounds and args.inject):
+        p.error("mailbox probe requires 1..64 rounds and no error injection")
     if args.direct_only and args.require_multipath:
         p.error("direct-only cannot require multipath")
     if args.prequantized and args.dispatch_dtype != "mxfp8":
@@ -108,6 +111,15 @@ def main():
                         combine_aiv=args.combine_aiv, reuse_counts=not args.no_reuse_counts)
     print("HEP_DTYPE_PROFILE", json.dumps(dict(rank=rank, dispatch=args.dispatch_dtype,
           combine=args.combine_dtype, record_bytes=ep.record_bytes())), flush=True)
+    if args.mailbox_probe_rounds:
+        report = ep.mailbox_probe(args.mailbox_probe_rounds)
+        print("HEP_MAILBOX_PROBE_PASS", json.dumps(dict(rank=rank, **report)), flush=True)
+        dist.barrier()
+        ep.close()
+        if rank == 0:
+            print(f"HEP_MAILBOX_SUITE_PASS world={world} rounds={args.mailbox_probe_rounds} peer_payload=0", flush=True)
+        dist.destroy_process_group()
+        return
     background = torch.tensor([args.background_bytes]*2, dtype=torch.int64, device="npu")
     def progress(epoch, stage):
         if args.trace_progress:

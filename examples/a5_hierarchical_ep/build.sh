@@ -48,7 +48,7 @@ import ctypes, sys
 library = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
 for name in ('hep_create', 'hep_dispatch', 'hep_create_v2', 'hep_dispatch_v2',
              'hep_record_bytes', 'hep_combine', 'hep_synchronize', 'hep_close',
-             'hep_set_direct_only', 'hep_execution_metrics', 'hep_configure', 'hep_execution_metrics_v2'):
+             'hep_set_direct_only', 'hep_execution_metrics', 'hep_configure', 'hep_execution_metrics_v2', 'hep_mailbox_probe'):
     getattr(library, name)
 print('ABI_CHECK PASS (no NPU execution)')
 PY

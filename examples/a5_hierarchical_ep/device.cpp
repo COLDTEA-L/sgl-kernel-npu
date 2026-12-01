@@ -23,18 +23,22 @@ __aicore__ inline void Flush(uint64_t address) {
     pipe_barrier(PIPE_ALL);
 }
 __aicore__ inline void WriteSlot(uint64_t address, uint64_t value) {
+    // Device-register mappings are not ordinary HBM. Restore the per-slot
+    // publication sequence used by the hardware-tested 98ceeef SubmitKernel.
+    // Do not batch stores to independently mapped XNs behind one cache flush.
+    Flush(address);
     *reinterpret_cast<volatile __gm__ uint64_t*>(address) = value;
+    Flush(address);
 }
 __aicore__ inline __gm__ hep::Metrics* Metrics(hep::Device d) {
     return reinterpret_cast<__gm__ hep::Metrics*>(d.arena+d.layout.metrics);
 }
 __aicore__ inline void Signal(hep::Device d, uint64_t epoch) {
     WriteSlot(d.xn[hep::Epoch], epoch);
-    // Publish all command variables and HBM data before releasing the CCU.
-    // One flush per command batch, rather than two full-cache flushes per field.
+    // Every XN is already published individually. Also order HBM payload
+    // visibility before the CKE; the CKE itself uses the same ordered store.
     Flush(d.arena);
     WriteSlot(d.gate, (1ULL<<63)|1ULL);
-    Flush(d.gate);
 }
 __aicore__ inline bool Await(hep::Device d, uint64_t epoch) {
     const uint64_t limit=d.debugWaitPolls?d.debugWaitPolls:100000000;
@@ -226,4 +230,33 @@ extern "C" void hep_dispatch_fused_launch(void* stream,hep::Device d,hep::Dispat
 }
 extern "C" void hep_combine_fused_launch(void* stream,hep::Device d,hep::CombineArgs a,uint64_t epoch) {
     CombineKernel<<<d.combineCores,nullptr,stream>>>(d,a,epoch);
+}
+
+// Diagnostic: many handshakes inside ONE AIV invocation, without peer traffic.
+// Uses the exact production WriteSlot/Signal/Await functions above.
+[[bisheng::core_ratio(0,1)]] __global__ __aicore__ void MailboxProbeKernel(hep::Device d,uint32_t rounds) {
+    auto m=GetMemory(d);hep::Store(m.state,hep::State{});
+    for(uint64_t epoch=1;epoch<=rounds;++epoch) {
+        const uint64_t sent=0x5a3c000000000000ULL+epoch*257;
+        WriteSlot(d.xn[hep::SourceAddress],sent);
+        WriteSlot(d.xn[hep::DirectBytes],epoch*64);
+        WriteSlot(d.xn[hep::RelayBytes],epoch*128);
+        WriteSlot(d.xn[hep::PathIndex],epoch%3);
+        WriteSlot(d.xn[hep::CommandMode],hep::PayloadOnly);
+        Signal(d,epoch);
+        if(!Await(d,epoch)) break;
+        Flush(d.xn[hep::ReceiveAddress]);
+        const auto echo=*reinterpret_cast<volatile __gm__ uint64_t*>(d.xn[hep::ReceiveAddress]);
+        if(!m.state->error) {
+            m.state->experts=sent;m.state->received=echo;
+            if(echo!=sent) m.state->error=hep::BadRecord;
+        }
+        // Finish the local handshake program even after an echo mismatch so
+        // the host can report it without leaving the CCU waiting on a gate.
+        m.state->packed=epoch;
+    }
+    Flush(d.arena);
+}
+extern "C" void hep_mailbox_probe_launch(void* stream,hep::Device d,uint32_t rounds) {
+    MailboxProbeKernel<<<1,nullptr,stream>>>(d,rounds);
 }

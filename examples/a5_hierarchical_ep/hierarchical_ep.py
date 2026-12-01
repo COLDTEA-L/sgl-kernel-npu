@@ -46,6 +46,7 @@ class HierarchicalEP:
         self.lib.hep_synchronize.argtypes = [p, p]
         self.lib.hep_debug_plan.argtypes = [p, p]
         self.lib.hep_close.argtypes = [p]
+        self.lib.hep_mailbox_probe.argtypes = [p, p, u, p]
         self.lib.hep_set_direct_only.argtypes = [p, u]
         self.lib.hep_execution_metrics.argtypes = [p, p]
         self.lib.hep_execution_metrics_v2.argtypes = [p, p]
@@ -69,6 +70,13 @@ class HierarchicalEP:
                     dtype_ids[dispatch_dtype], dtype_ids[combine_dtype], C.byref(self.handle)))
         self._check(self.lib.hep_set_direct_only(self.handle, int(direct_only)))
         self._check(self.lib.hep_configure(self.handle, dispatch_aiv, combine_aiv, int(reuse_counts)))
+
+    def mailbox_probe(self, rounds=64):
+        status = (C.c_uint64*8)()
+        code = self.lib.hep_mailbox_probe(self.handle, self._stream(), rounds, status)
+        if code:
+            raise RuntimeError(f"{self.lib.hep_last_error().decode()}; probe_status={list(status)}")
+        return dict(error=status[0], echo=status[1], sent=status[2], completed=status[3], sequence=status[7])
 
     def _check(self, code):
         if code:

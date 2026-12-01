@@ -1,3 +1,13 @@
+# 恢复逐项 XN/CKE 发布（2026-12-01）
+
+用户报告 `71fbf55` 双卡 BF16 的有效快照：100K 与 1M、缓存开关均停在 AIV 首阶段 expected=2；CCU phase=1/step=2，多数 seen_epoch=1/done=1，个别为 0。该 CCU 位置在 FullCounts 程序中是第三个 gate 的入口，不能称作“仍在等第二个 gate”。快照与正确阶段推进不一致，根因未证实。
+
+对比 `98ceeef` 的实际 device.cpp，旧版 Publish 对每次 XN/CKE store 都进行写前与写后 Flush；融合版曾把它合并为多次 store 后统一 Flush。本轮恢复旧序列，并添加执行阶段无 peer 通信的本地多轮回显探针，直接复用生产发布/等待函数；探针在一个 AIV 和一个 CCU 调用内测试 1..64 次握手，避免 Host 分轮下发掩盖连续发布问题。
+
+只读核查的 HCOMM `603f6e1` 源码显示 EventWait 的 V1 翻译使用 clearType=1，且变量/事件逐项调用 runtime 获取映射；这不等于已确认现场 9.3 的具体缓存/别名行为。没有增加 gate、删除错误检查或扩大超时来宣称修复。
+
+离线结果：无卡 cam_lyw_92 / CANN 9.2 完整 build.sh 通过，含 CPU routing、并行/计数/通知模型、五项工具测试、BF16 oracle、AIV/Host 编译与包含新探针 API 的 ABI 加载；日志 `/home/liuyuanwen/profiling/hep-fused-build/build_ordered_mmio.log`。Python、Shell 及文档命令语法检查通过。没有 NPU 执行证据；必须在 yuanwen_dsk / CANN 9.3.0 重编译后执行 FUSED_VALIDATION 第 2d 步，不能把此次构建结果当作连续握手或 Dispatch 已修复。
+
 # 首阶段握手固定化（2026-12-01）
 
 新增现场证据（用户提供）：`c385e2c` 双卡 BF16，100K/1M 的有效复测均出现 rank 0 phase=0/expected=1/step=4/peer=1/seen_epoch=1，rank 1 phase=0/expected=2/step=12/peer=0/seen_epoch=1。100K 复用开关结果相同。1M/no-reuse 被占卡、普通 no-reuse 被误杀的用例不作为有效证据。普通运行的 wrapper 退出 0 也不能覆盖日志中的 507046。

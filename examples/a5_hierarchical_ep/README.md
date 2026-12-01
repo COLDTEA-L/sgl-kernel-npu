@@ -103,3 +103,13 @@ Python 构造参数：`dispatch_aiv=1, combine_aiv=1, reuse_counts=True`。两�
 两程序各自单独 RegisterStart/End，共用预约的 XN/CKE 和通道，注册后检查公共控制 XN、peer XN、CKE 及诊断 XN 的地址稳定。`kernels=2 static_profiles=1` 表示初始化程序数，**每次算子仍只有 1 AIV + 1 CCU 启动**。正常 sequence 仍为一对算子 7，关闭缓存为 8。Host 只根据算子种类和初始化配置选择固定握手程序，不收集运行时流量，不替 AIV 选 helper。命令 XN 留作诊断，CCU 不再用它决定是否等待 metadata/payload gate。
 
 这是针对异常阶段推进的候选修正和简化，未证明它就是现场根因；注册、数值及等待是否恢复需按 FUSED_VALIDATION 第 2c 步上卡确认。
+
+## XN/CKE 发布恢复与本地连续握手探针
+
+`71fbf55` 现场快照显示 AIV 尚在首阶段等待 epoch=2，而 CCU 已到 phase=1/step=2。FullCounts 中这实际上是等待第三个 gate（第二阶段的计数 gate），不是等待 epoch=2 的 payload gate。该组合不能简单解释为第二个 gate 丢失；同样，停点变化本身不能证明前一次候选修正已解决某个根因。
+
+与现场已报告 EP8 通过的 `98ceeef` 对比，融合版将每个 XN/CKE 的 `Flush → scalar store → Flush` 改成了批量 XN store 后统一 Flush。当前恢复所有寄存器写入的逐项发布序列，包括初始化、peer 参数、Epoch 和 CKE；保留 HBM 发布顺序。SDK 对每个预约资源分别取得设备映射地址，不能未经验证把它当作普通 HBM 缓冲批写。旧值/映射别名的具体硬件机制尚未证实，不能仅凭现有快照宣称根因已确定。
+
+增加 `--mailbox-probe-rounds 4|64`：创建正常通信环境后，每 rank 单独运行一次 AIV + 一次 CCU，连续进行指定次数的 XN 值发布→CKE→CCU 回显与 Done→AIV 检查。探针直接复用生产 WriteSlot/Signal/Await；执行阶段没有 peer payload 或 peer Notify，初始化仍有 communicator/目录交换。使用独立的新进程运行，必须设置 HEP_DEBUG_WAIT_POLLS；成功后只关闭 handle，不在同一 handle 上继续 Dispatch。探针额外注册的程序仅在调用探针时创建。
+
+正常每算子启动次数仍为 1 AIV + 1 CCU，但逐项缓存维护恢复了控制侧开销；不能沿用批量发布时的性能预期。先验证正确性，再研究有 SDK/硬件依据的发布优化。复测见 FUSED_VALIDATION 第 2d 步。
