@@ -16,7 +16,7 @@ from topology_config import normalize_dies
 class HierarchicalEP:
     def __init__(self, tokens, width, topk, groups, nodes, dies=None, capacity=None,
                  max_paths=8, enable_l1=False, manifest=None, library=None,
-                 dispatch_dtype=torch.float32, combine_dtype=torch.float32):
+                 dispatch_dtype=torch.float8_e4m3fn, combine_dtype=torch.bfloat16, direct_only=False):
         if not dist.is_initialized() or dist.get_backend() != "gloo":
             raise ValueError("initialize the Gloo control process group first")
         self.rank, self.world = dist.get_rank(), dist.get_world_size()
@@ -45,6 +45,8 @@ class HierarchicalEP:
         self.lib.hep_synchronize.argtypes = [p, p]
         self.lib.hep_debug_plan.argtypes = [p, p]
         self.lib.hep_close.argtypes = [p]
+        self.lib.hep_set_direct_only.argtypes = [p, u]
+        self.lib.hep_execution_metrics.argtypes = [p, p]
         dies = normalize_dies(dies, self.world)
         if any(len(v) != self.world for v in (groups, nodes, dies)):
             raise ValueError("topology arrays must have WORLD_SIZE entries")
@@ -62,6 +64,7 @@ class HierarchicalEP:
                     self.capacity, *arrays, max_paths, int(enable_l1),
                     str(manifest).encode() if manifest else None, *roots,
                     dtype_ids[dispatch_dtype], dtype_ids[combine_dtype], C.byref(self.handle)))
+        self._check(self.lib.hep_set_direct_only(self.handle, int(direct_only)))
 
     def _check(self, code):
         if code:
@@ -182,3 +185,9 @@ class HierarchicalEP:
         names = ("peer", "direct_bytes", "alternate_bytes", "path", "kind", "helper")
         return [dict(zip(names, rows[6*p:6*p+6])) for p in range(self.world)
                 if rows[6*p+1] or rows[6*p+2]]
+
+    def execution_metrics(self):
+        data = (C.c_uint64*12)()
+        self._check(self.lib.hep_execution_metrics(self.handle, data))
+        return dict(plan_calls=data[0], metadata_rounds=data[1], payload_rounds=data[2],
+                    plan_phase=data[3], relay_bytes=list(data[4:8]), relay_flows=list(data[8:12]))

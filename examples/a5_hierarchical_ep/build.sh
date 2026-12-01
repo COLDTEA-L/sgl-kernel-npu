@@ -4,7 +4,7 @@ source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 output_dir=${BUILD_DIR:-"${source_dir}/build"}
 mkdir -p "${output_dir}"
 g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_core.cc" -o "${output_dir}/test_core"
-"${output_dir}/test_core"
+"${output_dir}/test_core" ${HEP_TEST_LEGACY_FP32:+--legacy-fp32}
 python3 "${source_dir}/test_tools.py"
 if python3 -c 'import torch' >/dev/null 2>&1; then
   g++ -std=c++17 -O2 -fPIC -shared "${source_dir}/test_codec.cc" -o "${output_dir}/libtest_codec.so"
@@ -35,7 +35,8 @@ python3 - "${output_dir}/libhierarchical_ep.so" <<'PY'
 import ctypes, sys
 library = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
 for name in ('hep_create', 'hep_dispatch', 'hep_create_v2', 'hep_dispatch_v2',
-             'hep_record_bytes', 'hep_combine', 'hep_synchronize', 'hep_close'):
+             'hep_record_bytes', 'hep_combine', 'hep_synchronize', 'hep_close',
+             'hep_set_direct_only', 'hep_execution_metrics'):
     getattr(library, name)
 print('ABI_CHECK PASS (no NPU execution)')
 PY

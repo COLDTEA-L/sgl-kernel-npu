@@ -12,6 +12,16 @@ enum Error : uint64_t { Ok, BadRoute, Capacity, BadRecord, DeviceTimeout };
 enum Stage : uint32_t { DispatchPrimary, DispatchExpand, CombinePrimary, CombineReturn };
 enum Field : uint32_t { SourceAddress, ReceiveAddress, DirectBytes, RelayBytes, PathIndex,
     Epoch, Done, XnCount };
+// Five independent command variables per peer; epoch/done are per operator phase.
+constexpr uint32_t PeerFields = 5;
+HEP_FN uint32_t PeerSlot(uint32_t peer, uint32_t field) { return XnCount + peer * PeerFields + field; }
+HEP_FN bool NeedsMultipath(uint64_t stage) {
+    return stage == DispatchExpand || stage == CombinePrimary;
+}
+struct Metrics {
+    uint64_t planCalls, metadataRounds, payloadRounds, planPhase;
+    uint64_t relayBytes[4], relayFlows[4];
+};
 enum DType : uint32_t { Fp32 = 0, Bf16 = 1, Fp8E4m3 = 2 };
 struct Config {
     uint32_t rank, world, tokens, width, topk, capacity, maxPaths, resources;
@@ -52,9 +62,11 @@ struct Memory {
     HEP_GM const Path* paths;
     HEP_GM const uint32_t* capacities;
     HEP_GM const uint32_t* groups;
+    HEP_GM const uint32_t* nodes = nullptr;
 };
 HEP_FN uint32_t TypeBytes(uint32_t type) { return type == Fp32 ? 4 : type == Bf16 ? 2 : 1; }
 HEP_FN uint64_t Align64(uint64_t n) { return (n+63)/64*64; }
+HEP_FN uint32_t CountPitch(Config c) { return uint32_t(Align64((uint64_t(c.world)+3)*8)/8); }
 HEP_FN uint64_t ScaleBytes(Config c) { return c.dispatchType == Fp8E4m3 ? (uint64_t(c.width)+63)/64*2 : 0; }
 HEP_FN uint64_t DispatchBytes(Config c) { return uint64_t(c.width)*TypeBytes(c.dispatchType); }
 HEP_FN uint64_t Stride(Config c) {
@@ -102,7 +114,7 @@ HEP_FN void CopyRow(HEP_GM uint8_t* dst, HEP_GM const uint8_t* src, uint64_t siz
 }
 HEP_FN void BeginPack(Config c, Memory m) {
     m.state->packed = 0;
-    for (uint32_t p = 0; p < c.world + 3; ++p) m.counts[p] = 0;
+    for (uint32_t p = 0; p < CountPitch(c); ++p) m.counts[p] = 0;
 }
 HEP_FN bool Reserve(Config c, Memory m, uint32_t peer) {
     if (m.state->packed >= c.capacity) { m.state->error = Capacity; return false; }
@@ -280,8 +292,8 @@ HEP_FN uint64_t Time(uint64_t bytes, uint32_t capacity) {
     return quotient*1000+tail;
 }
 HEP_FN uint64_t Max(uint64_t a, uint64_t b) { return a > b ? a : b; }
-HEP_FN void Plan(Config c, Memory m) {
-    const uint32_t pitch = c.world + 3;
+HEP_FN void Plan(Config c, Memory m, bool multipath = true) {
+    const uint32_t pitch = CountPitch(c);
     for (uint32_t s = 0; s < c.world; ++s)
         if (m.matrix[uint64_t(s) * pitch + c.world]) m.state->error = Max(m.state->error, m.matrix[uint64_t(s) * pitch + c.world]);
     uint64_t received = 0, sendOffset = 0;
@@ -298,24 +310,32 @@ HEP_FN void Plan(Config c, Memory m) {
         if (total > c.capacity) m.state->error = Max(m.state->error, Capacity);
     }
     m.state->received = m.state->error ? 0 : received;
+    // The direct-only stages need offsets, capacity/error checks and self copy,
+    // but never construct resource loads or search alternate paths.
+    if (multipath) {
     for (uint32_t r = 0; r < c.resources; ++r) m.loads[r] = 0;
     for (uint32_t s = 0; s < c.world; ++s) {
         m.loads[c.world * c.world + 2 * s] = m.matrix[uint64_t(s) * pitch + c.world + 1];
         m.loads[c.world * c.world + 2 * s + 1] = m.matrix[uint64_t(s) * pitch + c.world + 2];
+    }
     }
     for (uint32_t s = 0; s < c.world; ++s) {
         for (uint32_t d = 0; d < c.world; ++d) {
             const uint64_t f = uint64_t(s) * c.world + d;
             const uint64_t bytes = m.state->error ? 0 : m.matrix[uint64_t(s) * pitch + d] * WireStride(c,m.state->phase);
             Store(m.choices+f, Choice{bytes, 0, 0});
-            if (s == d) continue;
+            if (s == d || !multipath) continue;
             const Path base = Read(m.paths+f*c.maxPaths);
             m.loads[base.resource0] += bytes;
             if (base.resource1 != base.resource0) m.loads[base.resource1] += bytes;
         }
     }
-    for (uint32_t s = 0; s < c.world; ++s) for (uint32_t d = 0; d < c.world; ++d) {
+    if (multipath) for (uint32_t s = 0; s < c.world; ++s) for (uint32_t d = 0; d < c.world; ++d) {
         if (s == d) continue;
+        // Node-local alternatives do not consume another node's per-rank L1
+        // ports. All ranks of this node replay the same bounded decisions;
+        // do not search the other EP nodes or exchange another plan matrix.
+        if (m.nodes && (m.nodes[s] != m.nodes[c.rank] || m.nodes[d] != m.nodes[c.rank])) continue;
         const uint64_t f = uint64_t(s) * c.world + d;
         const Path base = Read(m.paths+f*c.maxPaths);
         const uint64_t bytes = m.choices[f].directBytes;

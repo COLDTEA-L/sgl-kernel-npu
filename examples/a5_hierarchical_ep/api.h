@@ -34,6 +34,11 @@ int hep_combine(void* handle, void* stream, const void* expert_output,
 int hep_synchronize(void* handle, uint64_t* status_eight_words);
 // Diagnostic only, after completion: world rows of peer/direct/alternate/path/kind/helper.
 int hep_debug_plan(void* handle, uint64_t* six_words_per_peer);
+// Set before first Dispatch. Same execution engine, force all payloads direct.
+int hep_set_direct_only(void* handle, uint32_t value);
+// Diagnostic after completion: plan_calls, metadata_rounds, payload_rounds,
+// plan_phase, relay_bytes[4], relay_flows[4]. Phases are 0..3 in execution order.
+int hep_execution_metrics(void* handle, uint64_t* twelve_words);
 int hep_close(void* handle);
 #ifdef __cplusplus
 }

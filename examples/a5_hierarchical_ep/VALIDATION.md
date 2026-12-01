@@ -1,3 +1,23 @@
+# 融合版验证记录（2026-12-01）
+
+代码变更：Dispatch / Combine 独立融合 AIV 入口；每算子 1 AIV + 1 聚合 CCU 启动；仅 Dispatch 阶段 2 / Combine 阶段 1 搜索多路径；必要计数通过 CCU 交换。增加 direct-only、阶段 metrics、预分配 C API 性能脚本。默认 dtype 与验收为 MXFP8/BF16、BF16/BF16。
+
+构建环境：原开发机 8.146.225.22 的 cam_lyw_92，`/home/liuyuanwen/profiling/hep-fused-build`，无卡 CANN 9.2 工具链。有卡目标环境是 yuanwen_dsk / CANN 9.3.0；构建代码没有 9.2 版本锁。
+
+本轮验证日志：`build.log`、`sanitizer.log`。完整上机流程见 [FUSED_VALIDATION.md](FUSED_VALIDATION.md)。后面的旧记录只描述历史版本，不能用来证明融合版在 NPU 上通过。
+
+## 已完成的离线检查
+
+- `bash build.sh`：目标 dtype 的 CPU 端到端参考回归，含 EP32 4×8；更大和奇数 EP 的 BF16 语义；阶段规划策略、物理节点搜索范围、直连对照、容量和非法输入、L1 TX/RX 与 helper 选择。
+- FP8 payload / E8M0 scale 的 bit-preserving transport，尾部宽度和 BF16 分层舍入；200000 个 FP32 bit pattern 转 BF16 与 PyTorch oracle 对照（这是 BF16 编码验证，不是 FP32 算子性能测试）。
+- 五项拓扑工具测试；AIV bisheng 编译、CCU Host 共享库编译链接、C API 加载，包含新增 policy 和 metrics 导出。
+- 目标 dtype 的 CPU 核心以 AddressSanitizer / UndefinedBehaviorSanitizer 运行，检测越界和未定义行为。
+- Python 与 Shell 语法检查。
+
+这些检查不执行真实 CCU 注册与 NPU 程序，也不验证新 benchmark 的 ACL events 在现场 SDK 上运行情况。新版硬件正确性、多路径实际流量、性能及真实 EP32 均待现场执行。旧版 `98ceeef` 的 EP8 FP32 100 轮通过是用户提供的历史现场证据。
+
+---
+
 # 本次无卡验证记录
 
 日期：2026-11-30。构建位置：`8.146.225.22` 的 `cam_lyw_92` Docker，工作目录 `/tmp/a5_hierarchical_ep`；CANN `/usr/local/Ascend/cann-9.2.0`，目标 `dav-c310-vec`。容器没有可运行的 NPU。

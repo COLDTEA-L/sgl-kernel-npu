@@ -1,5 +1,7 @@
 # DeepSeek V4.1 prefill dtype 调用链与本算子接口
 
+融合版的完整 CANN 9.3.0 测试顺序以 [FUSED_VALIDATION.md](FUSED_VALIDATION.md) 为准。两次硬件启动指预量化输入的 C API；自动量化仍有单独的官方算子调用。
+
 ## 源码核对结果
 
 本次读取服务器 `/home/liuyuanwen/vllm-ascend-dsv41` 的提交 `56debc194a42d473f8c456d4850369442d694c8f`，以及 CANN ops-transformer 提交 `91de0d9959ab57be7fcbef8b0592d16c242c5955`。以下结论针对 **A5 / W4A8 MXFP**；A3 INT8 路径和强制量化 Combine 的配置需要分别处理。
@@ -24,7 +26,7 @@ BF16 activations
 
 ## 支持范围和调用方式
 
-`dispatch_dtype` 支持 `torch.float32`、`torch.bfloat16`、`torch.float8_e4m3fn`；`combine_dtype` 支持 `torch.float32`、`torch.bfloat16`，可独立组合。默认仍为 FP32/FP32，以兼容原有调用。当前不支持 FP8 Combine、E5M2、INT8 或 FP4 激活通信；不会静默替换这些模式。
+`dispatch_dtype` 支持 `torch.float32`、`torch.bfloat16`、`torch.float8_e4m3fn`；`combine_dtype` 支持 `torch.float32`、`torch.bfloat16`，可独立组合。Python 默认改为 MXFP8/BF16，旧 C API `hep_create` 仍保留 FP32/FP32 行为。当前不支持 FP8 Combine、E5M2、INT8 或 FP4 激活通信；不会静默替换这些模式。
 
 ```python
 ep = HierarchicalEP(
@@ -86,7 +88,7 @@ BF16 转换使用最近偶数舍入，并保留 NaN/Inf 语义。`already_weight
 
 ## EP8 和 EP32 验证步骤
 
-先重新编译：`bash build.sh`。除了原有 CPU 回归，会运行所有六种 Dispatch/Combine dtype 组合，覆盖 EP8/EP32、宽度尾部、重复专家、scale 字节对应关系、阶段切换复用和 BF16 舍入。若有 CPU PyTorch，还会对 20 万个随机 FP32 bit pattern 与 PyTorch BF16 转换交叉验证；没有 PyTorch 会明确输出 SKIPPED，不冒充通过。
+先重新编译：`bash build.sh`。除了原有 CPU 回归，默认运行 BF16/BF16 和 MXFP8/BF16，覆盖 EP8/EP32、宽度尾部、重复专家、scale 字节对应关系、阶段切换复用和 BF16 舍入。若有 CPU PyTorch，还会对 20 万个随机 FP32 bit pattern 与 PyTorch BF16 转换交叉验证；没有 PyTorch 会明确输出 SKIPPED，不冒充通过。
 
 EP8 完整 dtype 回归：
 
@@ -96,7 +98,7 @@ export DIE_MAP=0,0,0,0,1,1,1,1
 bash run_ep8_dtypes.sh --dies "$DIE_MAP"
 ```
 
-该脚本包含 MXFP8/BF16 的四种逻辑分组与错误传播测试、其他 dtype 组合，以及 H=65 的预量化输入测试。详细日志需同时出现 `HEP_DTYPE_PROFILE` 和最终 `EP8_DTYPE_SUITE_PASS`。如果只想先跑目标路径：
+该脚本只测试 MXFP8/BF16 和 BF16/BF16：四种逻辑分组、错误传播、各 100 轮复用、H=5120，以及 H=65/5120 的预量化输入。FP32 硬件回归不是本轮验收项。详细日志需同时出现 `HEP_DTYPE_PROFILE` 和最终 `EP8_DTYPE_SUITE_PASS`。如果只想先跑目标路径：
 
 ```bash
 timeout --kill-after=10s 600s torchrun --standalone --nproc_per_node=8 test_distributed.py \
@@ -105,9 +107,9 @@ timeout --kill-after=10s 600s torchrun --standalone --nproc_per_node=8 test_dist
 
 硬件测试以官方 device quant 输出为参考，逐字节比较 Dispatch payload **及其 scale**；两者与 expert ID 一起核对，能发现 scale 丢失、错位或重复。然后运行可核对的专家计算，输出 BF16，再与独立分层归并参考比较。BF16 输出容差为 `rtol=0.008, atol=0.015625`，FP32 为 `2e-5`；Dispatch 字节检查不使用容差。测试用 Gloo 交换参考数据属于验收脚本，未加入算子的 planning 路径。
 
-验证真实多路径时，给测试命令追加当前机器生成的 `--manifest ... --require-multipath`；验证 L1 时追加 `--enable-l1`，步骤见 [README](README.md)。各模式都须检查实际 alternate 字节数，单纯数值通过不能证明 helper 被选中。
+验证真实多路径时，给测试命令追加当前机器生成的 `--manifest ... --require-multipath`；验证 L1 时追加 `--enable-l1`，步骤见 [FUSED_VALIDATION 第 4 步](FUSED_VALIDATION.md)。各模式都须检查实际 alternate 字节数，单纯数值通过不能证明 helper 被选中。
 
-真实 EP32 使用 README 的四节点 torchrun 配置，在四台都追加：
+真实 EP32 使用 FUSED_VALIDATION.md 第 8 步的四节点 torchrun 配置，在四台都追加：
 
 ```text
 --dispatch-dtype mxfp8 --combine-dtype bf16

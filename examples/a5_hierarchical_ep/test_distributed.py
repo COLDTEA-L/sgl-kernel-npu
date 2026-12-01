@@ -68,12 +68,16 @@ def main():
     p.add_argument("--manifest")
     p.add_argument("--max-paths", type=int, default=8)
     p.add_argument("--require-multipath", action="store_true")
+    p.add_argument("--require-no-l1", action="store_true", help="assert no optional L1 payload in either planned stage")
     p.add_argument("--background-bytes", type=int, default=0)
     p.add_argument("--inject", choices=("invalid_rank", "capacity"))
-    p.add_argument("--dispatch-dtype", choices=("fp32", "bf16", "mxfp8"), default="fp32")
-    p.add_argument("--combine-dtype", choices=("fp32", "bf16"), default="fp32")
+    p.add_argument("--dispatch-dtype", choices=("fp32", "bf16", "mxfp8"), default="mxfp8")
+    p.add_argument("--combine-dtype", choices=("fp32", "bf16"), default="bf16")
+    p.add_argument("--direct-only", action="store_true", help="same fused engine with optional paths disabled")
     p.add_argument("--prequantized", action="store_true", help="pass FP8+scale instead of BF16 to the MX dispatch adapter")
     args = p.parse_args()
+    if args.direct_only and args.require_multipath:
+        p.error("direct-only cannot require multipath")
     if args.prequantized and args.dispatch_dtype != "mxfp8":
         p.error("--prequantized requires --dispatch-dtype mxfp8")
     dtypes = dict(fp32=torch.float32, bf16=torch.bfloat16, mxfp8=torch.float8_e4m3fn)
@@ -96,11 +100,11 @@ def main():
                         dies=dies, max_paths=args.max_paths,
                         capacity=1 if args.inject == "capacity" else None,
                         enable_l1=args.enable_l1, manifest=args.manifest,
-                        dispatch_dtype=dispatch_dtype, combine_dtype=combine_dtype)
+                        dispatch_dtype=dispatch_dtype, combine_dtype=combine_dtype, direct_only=args.direct_only)
     print("HEP_DTYPE_PROFILE", json.dumps(dict(rank=rank, dispatch=args.dispatch_dtype,
           combine=args.combine_dtype, record_bytes=ep.record_bytes())), flush=True)
     background = torch.tensor([args.background_bytes]*2, dtype=torch.int64, device="npu")
-    relay_total = 0
+    relay_total = [0, 0]
     if args.inject:
         data = list(fixture(rank, world, args.tokens, args.width, args.topk, 0, "spread"))
         if args.inject == "invalid_rank" and rank == 0:
@@ -148,6 +152,11 @@ def main():
             l1_background=background, dynamic_scale=input_scale)
         dispatch_status = ep.synchronize()
         dispatch_plan = ep.debug_plan()
+        dispatch_metrics = ep.execution_metrics()
+        assert dispatch_metrics["plan_calls"] == (0 if args.direct_only else 1)
+        assert dispatch_metrics["plan_phase"] == 1
+        assert dispatch_metrics["metadata_rounds"] == dispatch_metrics["payload_rounds"] == 2
+        assert all(dispatch_metrics["relay_bytes"][i] == 0 for i in (0, 2, 3))
         expected = []
         for payload, scales, sr, se in inventories:
             for t in range(args.tokens):
@@ -165,24 +174,37 @@ def main():
         y = (values*(ids.float()[:, None]+1)+rank*.25).to(combine_dtype)
         output = ep.combine(y, l1_background=background)
         status = ep.synchronize()
+        combine_metrics = ep.execution_metrics()
+        combine_plan = ep.debug_plan()
+        assert combine_metrics["plan_calls"] == (0 if args.direct_only else 1)
+        assert combine_metrics["plan_phase"] == 2
+        assert combine_metrics["metadata_rounds"] == combine_metrics["payload_rounds"] == 2
+        assert all(combine_metrics["relay_bytes"][i] == 0 for i in (0, 1, 3))
+        assert dispatch_status["sequence"] == epoch*8+4 and status["sequence"] == epoch*8+8
+        if args.direct_only:
+            assert sum(dispatch_metrics["relay_bytes"]+combine_metrics["relay_bytes"]) == 0
+        if args.require_no_l1:
+            assert all(row["alternate_bytes"] == 0 or row["kind"] != 2 for row in dispatch_plan+combine_plan), "optional L1 was not suppressed"
         reference = reference_combine(source_values, routes, experts, weights, world, args.group_size, combine_dtype)
         torch.testing.assert_close(output.cpu().float(), reference.float(),
                                    rtol=.008 if combine_dtype == torch.bfloat16 else 2e-5,
                                    atol=.015625 if combine_dtype == torch.bfloat16 else 2e-5)
-        relay_total += status["relay_flows"]
+        relay_total[0] += sum(dispatch_metrics["relay_flows"])
+        relay_total[1] += sum(combine_metrics["relay_flows"])
         dist.barrier()
         print("HEP_ITER_PASS", json.dumps(dict(rank=rank, world=world, group_size=args.group_size,
               epoch=epoch, mode=mode, valid_experts=n, dispatch_dtype=args.dispatch_dtype,
               combine_dtype=args.combine_dtype, prequantized=args.prequantized, dispatch=dispatch_status,
-              dispatch_plan=dispatch_plan, final=status)), flush=True)
+              dispatch_plan=dispatch_plan, combine_plan=combine_plan, dispatch_metrics=dispatch_metrics,
+              combine_metrics=combine_metrics, final=status)), flush=True)
     total = torch.tensor(relay_total, dtype=torch.int64)
     dist.all_reduce(total)
-    if args.require_multipath and total.item() == 0:
-        raise AssertionError("no alternate payload selected; this is NOT a multipath pass")
+    if args.require_multipath and (total == 0).any():
+        raise AssertionError("a direction selected no alternate payload; this is NOT a two-direction multipath pass")
     ep.close()
     dist.barrier()
     if rank == 0:
-        print(f"HEP_DISTRIBUTED_PASS world={world} group_size={args.group_size} dispatch={args.dispatch_dtype} combine={args.combine_dtype} alternate_flows={total.item()}", flush=True)
+        print(f"HEP_DISTRIBUTED_PASS world={world} group_size={args.group_size} dispatch={args.dispatch_dtype} combine={args.combine_dtype} alternate_flows={int(total.sum())} dispatch_alternate_flows={int(total[0])} combine_alternate_flows={int(total[1])}", flush=True)
     dist.destroy_process_group()
 
 

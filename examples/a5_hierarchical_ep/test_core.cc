@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -12,7 +13,7 @@ struct Rank {
     hep::Config c;
     std::vector<uint8_t> send,recv,accum;
     std::vector<uint64_t> counts,matrix,offsets,loads;
-    std::vector<uint32_t> index,groups,capacities;
+    std::vector<uint32_t> index,groups,nodes,capacities;
     std::vector<hep::Mapping> mapping;
     std::vector<hep::Choice> choices;
     std::vector<hep::Path> paths;
@@ -25,11 +26,11 @@ struct Rank {
         : c{rank,world,3,width,6,capacity?capacity:world*3*6,3,world*world+2*world,dispatchType,combineType} {
         send.resize(c.capacity*std::max(hep::Stride(c),hep::CombineStride(c)));recv.resize(send.size());
         accum.resize(c.capacity*hep::AccumStride(c));
-        counts.resize(world+3);matrix.resize(world*(world+3));offsets.resize(2*world);
-        loads.resize(c.resources);index.resize(world*c.tokens);groups.resize(world);
+        counts.resize(hep::CountPitch(c));matrix.resize(world*hep::CountPitch(c));offsets.resize(2*world);
+        loads.resize(c.resources);index.resize(world*c.tokens);groups.resize(world);nodes.resize(world);
         capacities.resize(c.resources,1000);mapping.resize(c.capacity);choices.resize(world*world);
         paths.resize(world*world*c.maxPaths);
-        for(uint32_t r=0;r<world;++r) groups[r]=r/groupSize;
+        for(uint32_t r=0;r<world;++r) {groups[r]=r/groupSize;nodes[r]=r/8;}
         for(uint32_t s=0;s<world;++s) for(uint32_t d=0;d<world;++d) {
             auto* p=&paths[(s*world+d)*c.maxPaths];
             // Physical node of eight ranks; grouped tests use an independent logical partition.
@@ -44,17 +45,18 @@ struct Rank {
     }
     hep::Memory mem() {
         return {send.data(),recv.data(),accum.data(),counts.data(),matrix.data(),offsets.data(),
-            index.data(),mapping.data(),&state,choices.data(),loads.data(),paths.data(),capacities.data(),groups.data()};
+            index.data(),mapping.data(),&state,choices.data(),loads.data(),paths.data(),capacities.data(),groups.data(),nodes.data()};
     }
 };
 void Exchange(std::vector<Rank>& ranks) {
     const uint32_t world=ranks.size();
     for(auto& r:ranks) for(uint32_t s=0;s<world;++s)
-        std::copy(ranks[s].counts.begin(),ranks[s].counts.end(),r.matrix.begin()+s*(world+3));
-    for(auto& r:ranks) hep::Plan(r.c,r.mem());
+        std::copy(ranks[s].counts.begin(),ranks[s].counts.end(),r.matrix.begin()+s*hep::CountPitch(r.c));
+    for(auto& r:ranks) hep::Plan(r.c,r.mem(),hep::NeedsMultipath(r.state.phase));
     for(uint32_t s=0;s<world;++s) for(uint32_t d=0;d<world;++d) {
         auto& src=ranks[s];auto& dst=ranks[d];
         const auto choice=src.choices[s*world+d];
+        if(!hep::NeedsMultipath(src.state.phase)) Check(choice.relayBytes==0,"direct stage must not select alternate");
         Check(choice.directBytes+choice.relayBytes==(src.state.error?0:src.counts[d]*hep::WireStride(src.c,src.state.phase)),"split coverage");
         Check(choice.directBytes%64==0&&choice.relayBytes%64==0,"split alignment");
         const uint64_t bytes=choice.directBytes+choice.relayBytes;
@@ -237,7 +239,7 @@ void Schedules() {
 }
 void Budget() {
     Rank r(0,16,8);
-    const auto pitch=r.c.world+3;
+    const auto pitch=hep::CountPitch(r.c);
     r.matrix[1]=8;
     hep::Plan(r.c,r.mem());
     Check(r.choices[1].relayBytes>0,"idle L1 must be available in EP8 physical node");
@@ -259,7 +261,7 @@ void Budget() {
     h.matrix[1]=8;
     hep::Plan(h.c,h.mem());
     Check(h.choices[1].path==1,"first idle helper selected");
-    h.matrix[2*(8+3)+1]=100;
+    h.matrix[2*hep::CountPitch(h.c)+1]=100;
     hep::Plan(h.c,h.mem());
     Check(h.choices[1].path==2,"busy helper must be replaced by another helper");
     std::puts("BUDGET_PASS idle/background/cross-node TX/RX/dynamic-helper");
@@ -284,15 +286,45 @@ void Invalid() {
     Check(hep::Time(UINT64_MAX,1)==UINT64_MAX,"planner score saturates instead of wrapping");
 }
 }
-int main() {
+void StagePolicy() {
+    Rank r(0,8,8);
+    r.matrix[1]=8;
+    for(uint32_t stage=0;stage<4;++stage) {
+        r.state.phase=stage;
+        std::fill(r.loads.begin(),r.loads.end(),12345);
+        hep::Plan(r.c,r.mem(),hep::NeedsMultipath(stage));
+        const auto split=r.choices[1];
+        Check(split.directBytes+split.relayBytes==8*hep::WireStride(r.c,stage),"stage split coverage");
+        Check((split.relayBytes>0)==(stage==1||stage==2),"only fanout/gather may use alternate");
+        if(stage==0||stage==3) Check(r.loads[0]==12345,"direct stage must skip resource model");
+        hep::Plan(r.c,r.mem(),false);
+        Check(r.choices[1].relayBytes==0,"force direct policy");
+    }
+    Rank remote(0,16,8);
+    std::vector<uint32_t> nodes(16);
+    for(uint32_t i=0;i<16;++i) nodes[i]=i/8;
+    auto mem=remote.mem();mem.nodes=nodes.data();
+    remote.matrix[1]=8;remote.matrix[8*hep::CountPitch(remote.c)+9]=8;
+    remote.state.phase=hep::DispatchExpand;
+    hep::Plan(remote.c,mem,true);
+    Check(remote.choices[1].relayBytes>0,"own node planning");
+    Check(remote.choices[8*16+9].relayBytes==0,"do not plan another physical node");
+    std::puts("STAGE_POLICY_PASS dispatch=stage2 combine=stage1 direct_fallback=1");
+}
+int main(int argc,char** argv) {
     try {
-        for(uint32_t world:{2U,3U,8U,17U,32U,64U,128U}) {
+        const bool legacy=argc>1&&std::string(argv[1])=="--legacy-fp32";
+        if(legacy) for(uint32_t world:{2U,3U,8U,17U,32U,64U,128U}) {
             Case(world,1,false);Case(world,world<8?2:8,false);
         }
-        Case(8,4,true);Case(8,2,false);Invalid();Budget();Schedules();Bf16Bits();
-        for(uint32_t d:{hep::Fp32,hep::Bf16,hep::Fp8E4m3}) for(uint32_t c:{hep::Fp32,hep::Bf16}) {
-            DTypes(8,4,65,d,c);DTypes(32,8,128,d,c);
+        Invalid();Budget();Schedules();Bf16Bits();StagePolicy();
+        for(uint32_t world:{2U,3U,8U,17U,32U,64U,128U})
+            DTypes(world,world<8?2:8,65,hep::Bf16,hep::Bf16);
+        for(uint32_t d:{hep::Bf16,hep::Fp8E4m3}) {
+            DTypes(8,4,65,d,hep::Bf16);DTypes(32,8,128,d,hep::Bf16);
         }
+        if(legacy) for(uint32_t d:{hep::Fp32,hep::Bf16,hep::Fp8E4m3})
+            for(uint32_t c:{hep::Fp32,hep::Bf16}) DTypes(8,4,65,d,c);
         for(uint32_t width:{7U,32U,64U,129U}) DTypes(8,2,width,hep::Fp8E4m3,hep::Bf16);
         DTypes(8,4,128,hep::Fp8E4m3,hep::Bf16,true);
         DTypes(32,8,65,hep::Bf16,hep::Bf16,true);
