@@ -1,3 +1,17 @@
+# 本组首副本归属与 hot L1（2026-12-02）
+
+用户报告 `4f3cadc` 已在硬件完成至文档第 6 步，spread 出现分流，hot alternate_flows=0。源码确认问题在路径搜索之前：旧本组 primary 也取首个专家 rank，hot 的跨卡 payload 位于 DispatchPrimary/CombineReturn，而 NeedsMultipath 只允许 DispatchExpand/CombinePrimary；后两阶段只剩自拷贝。L0 有向 rank 对资源与 L1 TX/RX 资源在 Catalog 中分开编号，不能把零分流归因于它们使用了同一资源。
+
+只读对照旧 `feature/a5-ccu-single-port-l1-alltoall`：其 EP8 EID 目录将 L1 作为独立候选，L0/L1 probe 在同一源/目的数据流中分段并发；该结构没有当前两阶段 primary 归属造成的限制。旧 `feature/a5-ccu-ep8-bottleneck-alltoallv` 的 Host planner/fast selector 也直接接收源/目的矩阵，不能直接等同当前分阶段输入。以上源码对照不是旧版性能复测。
+
+本轮标量与多核 PrepareDispatch 都将目标为本组的 primary 设为源 rank；其他组仍取该 token 的首个选中专家 rank。不依赖固定 EP size，不增加 planning 阶段、kernel 下发或 gate。不改变远端组去重、Combine 计数转置及两轮 BF16 舍入结构；独立 oracle 更新 primary 对应的组归属。测试支持 `--pattern hot`，可在全程 hot 的数值校验中强制检查分流。
+
+无卡 cam_lyw_92 / CANN 9.2 完整 build.sh 已通过，日志 `/home/liuyuanwen/profiling/hep-fused-build/build_hot_primary.log`；包含 CPU EP8/EP32 hot、BF16/MXFP8 payload/scale、反向归并、L1 预算及 direct-only 对照、并行/计数缓存等价、BF16 oracle、AIV/Host 编译、ABI。合成拓扑 hot 用例中 BF16 两方向分流数为 2/3，MXFP8 为 3/3，忙预算和 direct-only 均为 0；这是 CPU 模型结果，不是 NPU 性能数据。Python 与文档 Shell 语法检查通过。新硬件验证见 FUSED_VALIDATION 第 4a，再做第 6/6a；真实 EP32 仍待第 8 步。
+
+新增 EP32 混合路由断言检查 source=0、目的 9/10/1/2/17/18 时，只产生 primary=0/9/17 三份，未给 1/10/18 再发首副本。最终 CPU suite 重跑及 test_core 的 AddressSanitizer/UndefinedBehaviorSanitizer 检查通过，日志 `hot_final_cpu.log`、`hot_sanitize.log`。
+
+范围：group-size=8 的物理 EP8 是本次 hot 性能目标；同物理节点被拆成多个逻辑组时，跨组首副本仍走基础路径。当前贪心 planner 的 25%/50%/75% 比例不能保证多条 hot 流的联合最优；分流非零不代表实际加速。
+
 # 恢复逐项 XN/CKE 发布（2026-12-01）
 
 用户报告 `71fbf55` 双卡 BF16 的有效快照：100K 与 1M、缓存开关均停在 AIV 首阶段 expected=2；CCU phase=1/step=2，多数 seen_epoch=1/done=1，个别为 0。该 CCU 位置在 FullCounts 程序中是第三个 gate 的入口，不能称作“仍在等第二个 gate”。快照与正确阶段推进不一致，根因未证实。

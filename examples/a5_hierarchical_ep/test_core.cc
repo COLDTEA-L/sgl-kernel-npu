@@ -48,11 +48,11 @@ struct Rank {
             index.data(),mapping.data(),&state,choices.data(),loads.data(),paths.data(),capacities.data(),groups.data(),nodes.data()};
     }
 };
-void Exchange(std::vector<Rank>& ranks) {
+void Exchange(std::vector<Rank>& ranks,bool multipath=true) {
     const uint32_t world=ranks.size();
     for(auto& r:ranks) for(uint32_t s=0;s<world;++s)
         std::copy(ranks[s].counts.begin(),ranks[s].counts.end(),r.matrix.begin()+s*hep::CountPitch(r.c));
-    for(auto& r:ranks) hep::Plan(r.c,r.mem(),hep::NeedsMultipath(r.state.phase));
+    for(auto& r:ranks) hep::Plan(r.c,r.mem(),multipath&&hep::NeedsMultipath(r.state.phase));
     for(uint32_t s=0;s<world;++s) for(uint32_t d=0;d<world;++d) {
         auto& src=ranks[s];auto& dst=ranks[d];
         const auto choice=src.choices[s*world+d];
@@ -190,7 +190,10 @@ void DTypes(uint32_t world,uint32_t groupSize,uint32_t width,uint32_t dispatchTy
                         local+=weighted?RoundCombine(y*r.weights[i],combineType):RoundCombine(y,combineType)*r.weights[i];
                     }
                 }
-                if(seen) primary[target]+=RoundCombine(local,combineType);
+                if(seen) {
+                    if(d/groupSize==r.c.rank/groupSize) target=r.c.rank;
+                    primary[target]+=RoundCombine(local,combineType);
+                }
             }
             float result=0;
             for(auto value:primary) result+=RoundCombine(value,combineType);
@@ -287,6 +290,16 @@ void Invalid() {
 }
 }
 void StagePolicy() {
+    Rank mixed(0,32,8);
+    const int32_t destinations[]={9,10,1,2,17,18};
+    for(uint32_t t=0;t<mixed.c.tokens;++t)
+        std::copy(destinations,destinations+6,mixed.routes.begin()+t*6);
+    hep::PackDispatch(mixed.c,mixed.mem(),mixed.input.data(),mixed.routes.data(),
+        mixed.experts.data(),mixed.weights.data());
+    Check(!mixed.state.error,"mixed EP32 primary placement error");
+    for(uint32_t d=0;d<32;++d)
+        Check(mixed.counts[d]==((d==0||d==9||d==17)?mixed.c.tokens:0),
+            "EP32 must retain own-group copy and deduplicate each remote group");
     Rank r(0,8,8);
     r.matrix[1]=8;
     for(uint32_t stage=0;stage<4;++stage) {
@@ -311,6 +324,78 @@ void StagePolicy() {
     Check(remote.choices[8*16+9].relayBytes==0,"do not plan another physical node");
     std::puts("STAGE_POLICY_PASS dispatch=stage2 combine=stage1 direct_fallback=1");
 }
+void HotPaths(uint32_t world,uint32_t dtype,bool busy,bool direct) {
+    std::vector<Rank> ranks;
+    std::vector<std::vector<uint8_t>> payload(world),scales(world),expanded(world),
+        outScales(world),expert(world),output(world);
+    const uint64_t background[2]={busy?1ULL<<30:0,busy?1ULL<<30:0};
+    for(uint32_t s=0;s<world;++s) {
+        ranks.emplace_back(s,world,8,0,65,dtype,hep::Bf16);
+        auto& r=ranks.back();const auto c=r.c;
+        payload[s].resize(c.tokens*hep::DispatchBytes(c),uint8_t(s+17));
+        scales[s].resize(c.tokens*hep::ScaleBytes(c),127);
+        expanded[s].resize(c.capacity*hep::DispatchBytes(c));
+        outScales[s].resize(c.capacity*hep::ScaleBytes(c));
+        expert[s].resize(c.capacity*c.width*2);
+        output[s].resize(c.tokens*c.width*2);
+        std::fill(r.routes.begin(),r.routes.end(),0);
+        std::fill(r.weights.begin(),r.weights.end(),.125F);
+        hep::PackDispatch(c,r.mem(),payload[s].data(),r.routes.data(),r.experts.data(),
+            r.weights.data(),scales[s].data());
+        hep::EndPack(c,r.mem(),background);
+        // Source need not be an expert. Other physical nodes still send just
+        // one copy per token to the selected primary (rank 0) on node 0.
+        const uint32_t owner=s<8?s:0;
+        for(uint32_t d=0;d<world;++d)
+            Check(r.counts[d]==(d==owner?c.tokens:0),"hot primary placement");
+    }
+    Exchange(ranks,!direct);
+    for(auto& r:ranks) {
+        Check(r.state.relayFlows==0,"primary stays direct");
+        hep::PackExpand(r.c,r.mem());hep::EndPack(r.c,r.mem(),background);
+    }
+    Exchange(ranks,!direct);
+    uint64_t dispatchFlows=0,combineFlows=0;
+    for(auto& r:ranks) {
+        auto s=r.c.rank;dispatchFlows+=r.state.relayFlows;
+        for(uint32_t d=0;d<world;++d) if(r.choices[s*world+d].relayBytes) {
+            Check(s>0&&s<8&&d==0,"hot dispatch must split local source to expert");
+            Check(r.choices[s*world+d].path==1,"hot dispatch uses synthetic L1");
+        }
+        hep::Expand(r.c,r.mem(),expanded[s].data(),r.ids.data(),&r.valid,outScales[s].data());
+        Check(!r.state.error&&r.valid==(s==0?world*r.c.tokens*r.c.topk:0),"hot expert multiplicity");
+        for(uint64_t row=0;row<r.valid;++row) {
+            const auto map=r.mapping[row];const auto bytes=hep::DispatchBytes(r.c),scale=hep::ScaleBytes(r.c);
+            Check(map.primary==(map.source<8?map.source:0),"hot mapping keeps source-owned local primary");
+            Check(std::equal(expanded[s].begin()+row*bytes,expanded[s].begin()+(row+1)*bytes,
+                payload[map.source].begin()+map.token*bytes),"hot payload bits");
+            if(scale) Check(std::equal(outScales[s].begin()+row*scale,outScales[s].begin()+(row+1)*scale,
+                scales[map.source].begin()+map.token*scale),"hot scales");
+            for(uint32_t j=0;j<r.c.width;++j) hep::StoreNumber(expert[s].data(),row*r.c.width+j,hep::Bf16,1);
+        }
+        hep::PackCombine(r.c,r.mem(),expert[s].data(),false);hep::EndPack(r.c,r.mem(),background);
+    }
+    Exchange(ranks,!direct);
+    for(auto& r:ranks) {
+        const auto s=r.c.rank;
+        combineFlows+=r.state.relayFlows;
+        for(uint32_t d=0;d<world;++d) if(r.choices[s*world+d].relayBytes)
+            Check(s==0&&d>0&&d<8&&r.choices[s*world+d].path==1,"hot combine must split expert to local source");
+        hep::PackReturn(r.c,r.mem());hep::EndPack(r.c,r.mem(),background);
+    }
+    combineFlows-=dispatchFlows;
+    Check((dispatchFlows>0)==(!busy&&!direct),"hot dispatch L1 admission/budget/direct");
+    Check((combineFlows>0)==(!busy&&!direct),"hot combine L1 admission/budget/direct");
+    Exchange(ranks,!direct);
+    for(auto& r:ranks) {
+        hep::Finish(r.c,r.mem(),output[r.c.rank].data());
+        Check(!r.state.error,"hot combine error");
+        for(uint32_t i=0;i<r.c.tokens*r.c.width;++i)
+            Check(hep::LoadNumber(output[r.c.rank].data(),i,hep::Bf16)==.75F,"hot independent sum");
+    }
+    std::printf("HOT_PATH_PASS world=%u dtype=%u busy=%u direct=%u dispatch_flows=%lu combine_flows=%lu\n",
+        world,dtype,busy,direct,dispatchFlows,combineFlows);
+}
 int main(int argc,char** argv) {
     try {
         const bool legacy=argc>1&&std::string(argv[1])=="--legacy-fp32";
@@ -318,6 +403,9 @@ int main(int argc,char** argv) {
             Case(world,1,false);Case(world,world<8?2:8,false);
         }
         Invalid();Budget();Schedules();Bf16Bits();StagePolicy();
+        for(uint32_t world:{8U,32U}) for(uint32_t dtype:{hep::Bf16,hep::Fp8E4m3}) {
+            HotPaths(world,dtype,false,false);HotPaths(world,dtype,true,false);HotPaths(world,dtype,false,true);
+        }
         for(uint32_t world:{2U,3U,8U,17U,32U,64U,128U})
             DTypes(world,world<8?2:8,65,hep::Bf16,hep::Bf16);
         for(uint32_t d:{hep::Bf16,hep::Fp8E4m3}) {

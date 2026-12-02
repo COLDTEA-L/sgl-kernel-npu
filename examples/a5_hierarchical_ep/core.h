@@ -157,6 +157,11 @@ HEP_FN void PackDispatch(Config c, Memory m, HEP_GM const void* hidden,
                 const int32_t r = ranks[uint64_t(t) * c.topk + k];
                 if (m.groups[r] == m.groups[peer]) { first = r; break; }
             }
+            // Keep the copy for our own group at the source, even if this
+            // rank hosts no selected expert. Its fanout/gather then uses the
+            // existing multipath stages; remote groups retain their first
+            // selected expert as primary. No extra planning or handshake.
+            if (first >= 0 && m.groups[peer] == m.groups[c.rank]) first = c.rank;
             if (first != int32_t(peer)) continue;
             if (!Reserve(c, m, peer)) return;
             auto* row = m.send + m.state->packed++ * stride;

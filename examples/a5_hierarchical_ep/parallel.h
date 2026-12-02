@@ -40,6 +40,9 @@ HEP_FN void PrepareDispatch(Config c,Memory m,Work w,HEP_GM const int32_t* ranks
             const auto rank=ranks[uint64_t(t)*c.topk+k];
             if(m.groups[rank]==m.groups[peer]) {first=rank;break;}
         }
+        // Source-owned primary for the source's group, including hot routes
+        // with no expert on the source. Remote group deduplication is unchanged.
+        if(first>=0&&m.groups[peer]==m.groups[c.rank]) first=c.rank;
         if(first!=int32_t(peer)) continue;
         if(!Reserve(c,m,peer)) return;
         const auto out=m.state->packed++;

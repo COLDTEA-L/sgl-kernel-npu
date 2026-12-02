@@ -33,7 +33,7 @@ def dequantize(payload, scales, width):
     return values
 
 
-def reference_combine(x, routes, experts, weights, world, group_size, dtype):
+def reference_combine(x, routes, experts, weights, world, group_size, dtype, source_rank):
     # Independent hierarchical oracle, including both BF16 wire rounding points.
     result = torch.zeros_like(x)
     for t in range(x.shape[0]):
@@ -48,6 +48,8 @@ def reference_combine(x, routes, experts, weights, world, group_size, dtype):
                     local += value * weights[t, k]
             if present:
                 owner = next(int(r) for r in routes[t] if int(r)//group_size == d//group_size)
+                if d//group_size == source_rank//group_size:
+                    owner = source_rank
                 primary.setdefault(owner, torch.zeros_like(x[t]))
                 primary[owner] += local.to(dtype).float()
         for owner in sorted(primary):
@@ -63,6 +65,7 @@ def main():
     p.add_argument("--width", type=int, default=128)
     p.add_argument("--topk", type=int, default=6)
     p.add_argument("--iterations", type=int, default=6)
+    p.add_argument("--pattern", choices=("cycle", "spread", "hot", "local"), default="cycle")
     p.add_argument("--dispatch-aiv", type=int, choices=(1, 2, 4, 8, 16), default=1)
     p.add_argument("--combine-aiv", type=int, choices=(1, 2, 4, 8, 16), default=1)
     p.add_argument("--mailbox-probe-rounds", type=int, default=0, help="1..64 local handshakes, then exit; no Dispatch")
@@ -155,7 +158,7 @@ def main():
         dist.destroy_process_group()
         return
     for epoch in range(args.iterations):
-        mode = ("spread", "hot", "local")[epoch % 3]
+        mode = ("spread", "hot", "local")[epoch % 3] if args.pattern == "cycle" else args.pattern
         x, routes, experts, weights = fixture(rank, world, args.tokens, args.width, args.topk, epoch, mode)
         if args.dispatch_dtype == "mxfp8":
             # Different block magnitudes detect lost, swapped or incorrectly flattened scales.
@@ -226,7 +229,7 @@ def main():
             assert sum(dispatch_metrics["relay_bytes"]+combine_metrics["relay_bytes"]) == 0
         if args.require_no_l1:
             assert all(row["alternate_bytes"] == 0 or row["kind"] != 2 for row in dispatch_plan+combine_plan), "optional L1 was not suppressed"
-        reference = reference_combine(source_values, routes, experts, weights, world, args.group_size, combine_dtype)
+        reference = reference_combine(source_values, routes, experts, weights, world, args.group_size, combine_dtype, rank)
         torch.testing.assert_close(output.cpu().float(), reference.float(),
                                    rtol=.008 if combine_dtype == torch.bfloat16 else 2e-5,
                                    atol=.015625 if combine_dtype == torch.bfloat16 else 2e-5)

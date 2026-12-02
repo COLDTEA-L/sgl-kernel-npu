@@ -274,6 +274,28 @@ timeout --kill-after=10s 600s torchrun --standalone --nproc_per_node=8 test_dist
 
 helper+L1 共存时同时传 `--manifest ... --enable-l1`。helper EID Write 的目标为最终接收卡，无应用层 helper HBM 中转；硬件端口和实际中转带宽仍应由现场计数器确认。不同负载若选择同一 helper 不代表失败；若声称动态切换，必须提供对应负载和路径变化证据。
 
+### 4a. 本组首副本修正后的 hot / L1 回归
+
+旧版 hot 零分流来自阶段错位：本组首副本也选 rank 0，跨卡流量落在 direct-only 的 Dispatch 阶段 1 / Combine 阶段 2。修正后本组首副本留在源 rank，EP8/group-size=8 的跨卡流量进入已有多路径阶段。先按第 1 步重编译（新增 `HOT_PATH_PASS`，CPU 覆盖 EP8/EP32、两种 dtype、L1 背景预算及 direct 对照），再执行本节。无需重复已通过的本地 mailbox 探针。
+
+先只启用 L1，不传 helper manifest，避免把 helper 分流当作 L1 证据：
+
+```bash
+for dtype in bf16 mxfp8; do
+  timeout --kill-after=10s 900s torchrun --standalone --nproc_per_node=8 test_distributed.py \
+    --group-size 8 --dies "$DIE_MAP" --pattern hot --enable-l1 --require-multipath \
+    --iterations 100 --tokens 256 --width 5120 --dispatch-dtype "$dtype" --combine-dtype bf16
+done
+```
+
+必须两个方向都有非零 alternate；`dispatch_plan` 中 `1..7 → 0`、`combine_plan` 中 `0 → 1..7` 有 kind=2/alternate_bytes>0，且数值、FP8 scale、100 轮 sequence 检查通过。不要求七条流全部分流，也不要求两个方向分流条数相同。首副本/返回阶段仍没有 alternate。保存每 rank 的 metrics 和计划。
+
+分别在独立进程重跑上面命令的三种对照：①追加 `--no-reuse-counts`；②去掉 `--require-multipath`、追加 `--direct-only`；③去掉 `--require-multipath`、追加 `--background-bytes 1073741824 --require-no-l1`。后两项要求 alternate=0，三项均须数值通过。然后按第 3a 做核数回归（其循环含 hot），再按第 6/6a 做性能。
+
+hot 性能用第 6 步命令加 `--pattern hot --tokens 256`，保留 `--enable-l1 --require-multipath`，先不传 manifest；分别测 8/64/256 tokens。direct 与 multipath 必须使用同一份修正后的代码，且关闭诊断。先确认 L1 确实被选，再比较 Dispatch/Combine/pair；不能把首副本布局变化的收益全部算成多路径收益。若有分流仍无净收益，保留负结果并看 profiler，而非再次解释成 EP8 不支持 L1。
+
+本节针对物理单节点、group-size=8；group-size<8 的跨逻辑组首副本仍走基础路径。EP32 CPU 通过仅验证本组/远端组规则和数值，真实跨机仍待第 8 步。
+
 ## 5. 强制 direct 的同执行器正确性对照
 
 ```bash
@@ -296,7 +318,7 @@ timeout --kill-after=15s 1200s torchrun --standalone --nproc_per_node=8 benchmar
   --require-multipath --warmup 10 --iterations 100 --output logs/bench_mxfp8_t64.json
 ```
 
-随后对 BF16/BF16 重复；tokens 至少覆盖 8、64、256，pattern 覆盖 spread/hot/local。hot/local 可能没有可分流的节点内 payload，测试这两档时不加 `--require-multipath`。L1 高背景预算场景也应去掉此要求。
+随后对 BF16/BF16 重复；tokens 至少覆盖 8、64、256，pattern 覆盖 spread/hot/local。EP8/group-size=8 的 hot 现在应按第 4a 步验证 L1 分流，并保留 `--require-multipath`；local 没有跨卡 payload，去掉此要求。L1 高背景预算场景也应去掉此要求。
 
 输出每轮最慢 rank 的 Dispatch、Combine、两者合计的 ACL event 时间，以及 Host enqueue+同步的 wall time，汇总 P50/P90/mean。`latency_reduction_pct` 大于 0 才表示缩短，负值必须原样保留。零 alternate 不能称作多路径性能测试成功。
 
@@ -321,7 +343,7 @@ bash benchmark_aiv_sweep.sh --dies "$DIE_MAP" --group-size 8 \
 
 CSV 分别比较：同 policy/计数模式的 1 核基线（`aiv1_pair_reduction_pct`）、同核数/policy 的关闭计数复用基线（`reuse_combine_reduction_pct`）、同核数/计数模式的 direct 基线（`multipath_pair_reduction_pct`）。数值为 ABBA 两次 P50 的均值所算的降幅，负数原样保留；缺少基线留空。三列不能直接相加。
 
-tokens=8/64/256、spread/hot/local 分别运行独立目录；hot/local 或高背景预算不强制 alternate。先从对称扫描选候选档，再用 `benchmark_fused.py --dispatch-aiv 4 --combine-aiv 8 ... --output ...` 等独立配置微调，不能仅用单个负载选全局默认值。结合 msprof 检查实际 block 数和同步开销；更多核可能反而变慢。
+tokens=8/64/256、spread/hot/local 分别运行独立目录；EP8/group-size=8 的 hot 应先通过第 4a 并要求 alternate，local 或高背景预算不强制 alternate。先从对称扫描选候选档，再用 `benchmark_fused.py --dispatch-aiv 4 --combine-aiv 8 ... --output ...` 等独立配置微调，不能仅用单个负载选全局默认值。结合 msprof 检查实际 block 数和同步开销；更多核可能反而变慢。
 
 ## 7. 无跨机环境时可完成的 EP32 检查
 
