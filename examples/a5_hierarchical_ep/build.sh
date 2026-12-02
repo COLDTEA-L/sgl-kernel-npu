@@ -9,6 +9,8 @@ g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_parallel.cc" -o "${
 "${output_dir}/test_parallel"
 g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_channel_protocol.cc" -o "${output_dir}/test_channel_protocol"
 "${output_dir}/test_channel_protocol"
+g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_global_plan.cc" -o "${output_dir}/test_global_plan"
+"${output_dir}/test_global_plan"
 python3 "${source_dir}/test_tools.py"
 if python3 -c 'import torch' >/dev/null 2>&1; then
   g++ -std=c++17 -O2 -fPIC -shared "${source_dir}/test_codec.cc" -o "${output_dir}/libtest_codec.so"
@@ -48,7 +50,7 @@ import ctypes, sys
 library = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
 for name in ('hep_create', 'hep_dispatch', 'hep_create_v2', 'hep_dispatch_v2',
              'hep_record_bytes', 'hep_combine', 'hep_synchronize', 'hep_close',
-             'hep_set_direct_only', 'hep_execution_metrics', 'hep_configure', 'hep_execution_metrics_v2', 'hep_mailbox_probe'):
+             'hep_set_direct_only', 'hep_execution_metrics', 'hep_configure', 'hep_execution_metrics_v2', 'hep_execution_metrics_v3', 'hep_mailbox_probe'):
     getattr(library, name)
 print('ABI_CHECK PASS (no NPU execution)')
 PY

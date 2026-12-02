@@ -8,6 +8,7 @@ import torch
 import torch.distributed as dist
 import torch_npu  # noqa: F401
 from hierarchical_ep import HierarchicalEP
+from planner_checks import check_node_plans
 from topology_config import add_die_arguments, resolve_dies
 
 
@@ -235,6 +236,10 @@ def main():
                                    atol=.015625 if combine_dtype == torch.bfloat16 else 2e-5)
         relay_total[0] += sum(dispatch_metrics["relay_flows"])
         relay_total[1] += sum(combine_metrics["relay_flows"])
+        plans = [None]*world
+        dist.all_gather_object(plans, (dispatch_metrics, combine_metrics))
+        check_node_plans([p[0] for p in plans])
+        check_node_plans([p[1] for p in plans])
         dist.barrier()
         print("HEP_ITER_PASS", json.dumps(dict(rank=rank, world=world, group_size=args.group_size,
               epoch=epoch, mode=mode, valid_experts=n, dispatch_dtype=args.dispatch_dtype,

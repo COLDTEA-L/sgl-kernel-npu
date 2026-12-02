@@ -18,6 +18,7 @@ import torch.distributed as dist
 import torch_npu
 
 from hierarchical_ep import HierarchicalEP
+from planner_checks import check_node_plans
 from test_distributed import fixture
 from topology_config import add_die_arguments, resolve_dies
 
@@ -130,11 +131,19 @@ def main():
         assert metrics["control_rounds"] == (0 if args.no_reuse_counts else 1)
         assert metrics["aiv_blocks"] == args.combine_aiv
         gathered = [None]*world
-        dist.all_gather_object(gathered, dict(samples=rows, metrics=metrics, status=status))
+        dist.all_gather_object(gathered, dict(samples=rows, metrics=metrics, status=status, combine_plan=ep.debug_plan()))
+        check_node_plans([g['metrics'] for g in gathered])
         if rank == 0:
             # Use the slowest rank per sample, not a selected fast rank.
             slowest = [[max(g["samples"][i][j] for g in gathered) for j in range(4)] for i in range(args.iterations)]
             record = dict(policy=policy, world=world,
+                combine_direct_bytes=sum(p['direct_bytes'] for g in gathered for p in g['combine_plan']),
+                combine_alternate_bytes=sum(p['alternate_bytes'] for g in gathered for p in g['combine_plan']),
+                node_plans=list({g['metrics']['plan_node']: dict(node=g['metrics']['plan_node'],
+                    before=g['metrics']['model_peak_before'], after=g['metrics']['model_peak_after'],
+                    accepted=g['metrics']['plan_accepted'], moves=g['metrics']['node_alternate_flows'],
+                    half_split_peak=g['metrics']['half_split_peak'], policy=g['metrics']['selected_policy'])
+                    for g in gathered}.values()),
                 timings={name:distribution([row[j] for row in slowest]) for j, name in enumerate(("dispatch", "combine", "pair", "host_pair"))},
                 alternate_flows=sum(g["status"]["relay_flows"] for g in gathered),
                 combine_alternate_flows=sum(sum(g["metrics"]["relay_flows"]) for g in gathered),

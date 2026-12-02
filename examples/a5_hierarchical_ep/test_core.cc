@@ -258,13 +258,13 @@ void Budget() {
     r.matrix[pitch+16+2]=100*hep::Stride(r.c);
     hep::Plan(r.c,r.mem());
     Check(r.choices[1].relayBytes==0,"background RX must suppress optional L1");
-    Rank h(0,8,8);
+    Rank h(0,8,8,512);
     h.paths[3+1]={1,1,2,2,2*8+1};
     h.paths[3+2]={1,1,3,3,3*8+1};
-    h.matrix[1]=8;
+    h.matrix[1]=100;
     hep::Plan(h.c,h.mem());
     Check(h.choices[1].path==1,"first idle helper selected");
-    h.matrix[2*hep::CountPitch(h.c)+1]=100;
+    h.matrix[2*hep::CountPitch(h.c)+1]=60;
     hep::Plan(h.c,h.mem());
     Check(h.choices[1].path==2,"busy helper must be replaced by another helper");
     std::puts("BUDGET_PASS idle/background/cross-node TX/RX/dynamic-helper");

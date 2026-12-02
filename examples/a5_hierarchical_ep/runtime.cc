@@ -551,7 +551,7 @@ struct Runtime {
         }
         std::printf("HEP_REGISTER_PASS rank=%u kernels=2 die=%u shared_mapping_stable=1 command_variables=%u notify_slots_used=%u address_error_mask=%u static_profiles=1 ordered_mmio=1\n",
             c.rank,die,variablesCount,hep::channel::SlotsUsed,unsigned(hep::channel::AddressAndErrorMask));
-        std::printf("HEP_EXECUTION_PROFILE rank=%u mode=fused aiv_launches=1 ccu_launches=1 runtime_hccl_calls=0 planning_stages=1 configurable_aiv=1 count_reuse_available=1\n",c.rank);
+        std::printf("HEP_EXECUTION_PROFILE rank=%u mode=fused aiv_launches=1 ccu_launches=1 runtime_hccl_calls=0 planning_stages=1 configurable_aiv=1 count_reuse_available=1 node_global_target_planner=1\n",c.rank);
         std::fflush(stdout);
     }
     void Bind(void* stream) {
@@ -784,6 +784,17 @@ extern "C" int hep_configure(void* handle,uint32_t dispatchCores,uint32_t combin
     API_END
 }
 extern "C" int hep_execution_metrics_v2(void* handle,uint64_t* output) {
+    API_BEGIN
+    Require(handle&&output,"null metrics argument");
+    auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);
+    if(r.callerStream) r.Sync(r.callerStream);
+    r.Sync(r.routeStream);
+    CHECK(aclrtMemcpy(output,17*8,r.Pointer(r.device.layout.metrics),
+        17*8,ACL_MEMCPY_DEVICE_TO_HOST));
+    API_END
+}
+
+extern "C" int hep_execution_metrics_v3(void* handle,uint64_t* output) {
     API_BEGIN
     Require(handle&&output,"null metrics argument");
     auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);

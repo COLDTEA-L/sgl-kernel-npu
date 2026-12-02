@@ -18,10 +18,12 @@ HEP_FN uint32_t PeerSlot(uint32_t peer, uint32_t field) { return XnCount + peer 
 HEP_FN bool NeedsMultipath(uint64_t stage) {
     return stage == DispatchExpand || stage == CombinePrimary;
 }
+struct PlanStats { uint64_t before, after, accepted, moves, halfPeak, policy; };
 struct Metrics {
     uint64_t planCalls, metadataRounds, payloadRounds, planPhase;
     uint64_t relayBytes[4], relayFlows[4];
     uint64_t countRounds, controlRounds, cachedPhases, metadataSentBytes, aivBlocks;
+    PlanStats plan{};
 };
 enum Command : uint64_t { FullCounts, ControlOnly, PayloadOnly };
 // Transport sequencing is operator-static, never a routing/planner decision.
@@ -304,7 +306,128 @@ HEP_FN uint64_t Time(uint64_t bytes, uint32_t capacity) {
     return quotient*1000+tail;
 }
 HEP_FN uint64_t Max(uint64_t a, uint64_t b) { return a > b ? a : b; }
-HEP_FN void Plan(Config c, Memory m, bool multipath = true) {
+// Inverse of Time(): largest byte load whose rounded service score <= target.
+// Saturating arithmetic also handles high external background budgets.
+HEP_FN uint64_t ByteBudget(uint64_t target,uint32_t capacity) {
+    const uint64_t limit=~uint64_t{0};
+    const uint64_t tail=(target%1000)*capacity/1000;
+    if(capacity && target/1000>(limit-tail)/capacity) return limit;
+    return target/1000*capacity+tail;
+}
+HEP_FN bool InPlanNode(Config c,Memory m,uint32_t r) {
+    return !m.nodes || m.nodes[r]==m.nodes[c.rank];
+}
+HEP_FN bool NodeLocal(Config c,Memory m,uint32_t s,uint32_t d) {
+    return InPlanNode(c,m,s)&&InPlanNode(c,m,d);
+}
+HEP_FN uint64_t ResourcePeak(Config c,Memory m) {
+    uint64_t peak=0;
+    for(uint32_t s=0;s<c.world;++s) if(InPlanNode(c,m,s)) {
+        for(uint32_t d=0;d<c.world;++d) if(InPlanNode(c,m,d)) {
+            const auto r=s*c.world+d;
+            peak=Max(peak,Time(m.loads[r],m.capacities[r]));
+        }
+        for(uint32_t p=0;p<2;++p) {
+            const auto r=c.world*c.world+2*s+p;
+            peak=Max(peak,Time(m.loads[r],m.capacities[r]));
+        }
+    }
+    return peak;
+}
+// Reconstruct loads from the shared whole-EP matrix, but optimize ONLY this
+// physical node. Cross-node traffic and background occupy its TX/RX ports;
+// unrelated remote-node peaks must not veto a locally beneficial plan.
+HEP_FN void DirectPlan(Config c,Memory m,bool resources) {
+    if(resources) {
+        for(uint32_t r=0;r<c.resources;++r) m.loads[r]=0;
+        for(uint32_t s=0;s<c.world;++s) {
+            m.loads[c.world*c.world+2*s]=m.matrix[uint64_t(s)*CountPitch(c)+c.world+1];
+            m.loads[c.world*c.world+2*s+1]=m.matrix[uint64_t(s)*CountPitch(c)+c.world+2];
+        }
+    }
+    for(uint32_t s=0;s<c.world;++s) for(uint32_t d=0;d<c.world;++d) {
+        const uint64_t f=uint64_t(s)*c.world+d;
+        const uint64_t bytes=m.state->error?0:m.matrix[uint64_t(s)*CountPitch(c)+d]*WireStride(c,m.state->phase);
+        Store(m.choices+f,Choice{bytes,0,0});
+        if(s==d||!resources) continue;
+        const auto base=Read(m.paths+f*c.maxPaths);
+        m.loads[base.resource0]+=bytes;
+        if(base.resource1!=base.resource0) m.loads[base.resource1]+=bytes;
+    }
+}
+// A fixed-ratio baseline on the registered topology: use the first valid
+// alternate per flow (catalog order), moving half rounded DOWN to 64 bytes.
+// An unavailable alternate remains direct. This is not a fabricated port map.
+HEP_FN void HalfPlan(Config c,Memory m) {
+    for(uint32_t s=0;s<c.world;++s) for(uint32_t d=0;d<c.world;++d) {
+        if(s==d||!NodeLocal(c,m,s,d)) continue;
+        const uint64_t f=uint64_t(s)*c.world+d;
+        const auto bytes=m.choices[f].directBytes;
+        const uint64_t move=bytes/128*64;
+        if(!move) continue;
+        for(uint32_t p=1;p<c.maxPaths;++p) {
+            const auto alt=Read(m.paths+f*c.maxPaths+p);
+            if(!alt.valid) continue;
+            const auto base=Read(m.paths+f*c.maxPaths);
+            m.loads[base.resource0]-=move;
+            if(base.resource1!=base.resource0) m.loads[base.resource1]-=move;
+            m.loads[alt.resource0]+=move;
+            if(alt.resource1!=alt.resource0) m.loads[alt.resource1]+=move;
+            Store(m.choices+f,Choice{bytes-move,move,p});break;
+        }
+    }
+}
+HEP_FN bool TryGlobalTarget(Config c,Memory m,uint64_t target) {
+    // A complete node-wide candidate is evaluated before publication to CCU.
+    // Rank order is deterministic; a greedy failure is NOT an infeasibility proof.
+    for(uint32_t s=0;s<c.world;++s) for(uint32_t d=0;d<c.world;++d) {
+        if(s==d||!NodeLocal(c,m,s,d)) continue;
+        const uint64_t f=uint64_t(s)*c.world+d;
+        const auto base=Read(m.paths+f*c.maxPaths);
+        const auto bytes=m.choices[f].directBytes;
+        if(!bytes) continue;
+        uint64_t need=0;
+        const uint32_t baseResources[2]={base.resource0,base.resource1};
+        for(uint32_t j=0;j<2;++j) {
+            const auto r=baseResources[j];
+            const auto budget=ByteBudget(target,m.capacities[r]);
+            if(m.loads[r]>budget) need=Max(need,m.loads[r]-budget);
+        }
+        if(!need) continue;
+        if(need>bytes) return false;
+        const uint64_t move=(need/64+(need%64!=0))*64;
+        if(move>bytes) return false;
+        uint64_t best=~uint64_t{0};uint32_t chosen=0;
+        for(uint32_t p=1;p<c.maxPaths;++p) {
+            const auto alt=Read(m.paths+f*c.maxPaths+p);
+            if(!alt.valid) continue;
+            const uint32_t rs[4]={base.resource0,base.resource1,alt.resource0,alt.resource1};
+            bool fits=true;uint64_t score=0;
+            for(uint32_t j=0;j<4;++j) {
+                const auto r=rs[j];uint64_t next=m.loads[r];
+                if(r==base.resource0||r==base.resource1) next-=move;
+                if(r==alt.resource0||r==alt.resource1) {
+                    if(next>~uint64_t{0}-move) {fits=false;break;}
+                    next+=move;
+                }
+                const auto t=Time(next,m.capacities[r]);
+                if(t>target) {fits=false;break;}
+                score=Max(score,t);
+            }
+            if(fits&&(!chosen||score<best)) {chosen=p;best=score;}
+        }
+        if(!chosen) return false;
+        const auto alt=Read(m.paths+f*c.maxPaths+chosen);
+        m.loads[base.resource0]-=move;
+        if(base.resource1!=base.resource0) m.loads[base.resource1]-=move;
+        m.loads[alt.resource0]+=move;
+        if(alt.resource1!=alt.resource0) m.loads[alt.resource1]+=move;
+        Store(m.choices+f,Choice{bytes-move,move,chosen});
+    }
+    // Includes every local L0 edge and local TX/RX port, with fixed traffic.
+    return ResourcePeak(c,m)<=target;
+}
+HEP_FN void Plan(Config c, Memory m, bool multipath = true, HEP_GM PlanStats* stats = nullptr) {
     const uint32_t pitch = CountPitch(c);
     for (uint32_t s = 0; s < c.world; ++s)
         if (m.matrix[uint64_t(s) * pitch + c.world]) m.state->error = Max(m.state->error, m.matrix[uint64_t(s) * pitch + c.world]);
@@ -322,67 +445,41 @@ HEP_FN void Plan(Config c, Memory m, bool multipath = true) {
         if (total > c.capacity) m.state->error = Max(m.state->error, Capacity);
     }
     m.state->received = m.state->error ? 0 : received;
-    // The direct-only stages need offsets, capacity/error checks and self copy,
-    // but never construct resource loads or search alternate paths.
-    if (multipath) {
-    for (uint32_t r = 0; r < c.resources; ++r) m.loads[r] = 0;
-    for (uint32_t s = 0; s < c.world; ++s) {
-        m.loads[c.world * c.world + 2 * s] = m.matrix[uint64_t(s) * pitch + c.world + 1];
-        m.loads[c.world * c.world + 2 * s + 1] = m.matrix[uint64_t(s) * pitch + c.world + 2];
-    }
-    }
-    for (uint32_t s = 0; s < c.world; ++s) {
-        for (uint32_t d = 0; d < c.world; ++d) {
-            const uint64_t f = uint64_t(s) * c.world + d;
-            const uint64_t bytes = m.state->error ? 0 : m.matrix[uint64_t(s) * pitch + d] * WireStride(c,m.state->phase);
-            Store(m.choices+f, Choice{bytes, 0, 0});
-            if (s == d || !multipath) continue;
-            const Path base = Read(m.paths+f*c.maxPaths);
-            m.loads[base.resource0] += bytes;
-            if (base.resource1 != base.resource0) m.loads[base.resource1] += bytes;
+    DirectPlan(c,m,multipath);
+    PlanStats report{};
+    if(multipath) {
+        report.before=ResourcePeak(c,m);report.after=report.before;
+        HalfPlan(c,m);report.halfPeak=ResourcePeak(c,m);
+        if(!m.state->error&&report.halfPeak<report.before) {
+            report.after=report.halfPeak;report.policy=1;
         }
-    }
-    if (multipath) for (uint32_t s = 0; s < c.world; ++s) for (uint32_t d = 0; d < c.world; ++d) {
-        if (s == d) continue;
-        // Node-local alternatives do not consume another node's per-rank L1
-        // ports. All ranks of this node replay the same bounded decisions;
-        // do not search the other EP nodes or exchange another plan matrix.
-        if (m.nodes && (m.nodes[s] != m.nodes[c.rank] || m.nodes[d] != m.nodes[c.rank])) continue;
-        const uint64_t f = uint64_t(s) * c.world + d;
-        const Path base = Read(m.paths+f*c.maxPaths);
-        const uint64_t bytes = m.choices[f].directBytes;
-        uint64_t bestGain = 0, bestMove = 0, bestPath = 0;
-        for (uint32_t p = 1; p < c.maxPaths; ++p) {
-            const Path alt = Read(m.paths+f*c.maxPaths+p);
-            if (!alt.valid) continue;
-            uint32_t resources[4] = {base.resource0, base.resource1, alt.resource0, alt.resource1};
-            for (uint32_t fraction = 1; fraction <= 3; ++fraction) {
-                const uint64_t move = (bytes / 4 * fraction) / 64 * 64;
-                if (!move) continue;
-                uint64_t before = 0, after = 0;
-                for (uint32_t j = 0; j < 4; ++j) {
-                    uint32_t r = resources[j];
-                    uint64_t next = m.loads[r];
-                    if (r == base.resource0 || r == base.resource1) next -= move;
-                    if (r == alt.resource0 || r == alt.resource1) next += move;
-                    before = Max(before, Time(m.loads[r], m.capacities[r]));
-                    after = Max(after, Time(next, m.capacities[r]));
-                }
-                if (before > after && before - after > bestGain) {
-                    bestGain = before - after; bestMove = move; bestPath = p;
-                }
+        // Compare a fixed 50% candidate and six bounded node-wide targets.
+        // Dynamic selection must beat BOTH direct and a useful half-split plan.
+        if(!m.state->error&&report.before) for(uint32_t divisor=2;divisor<=64;divisor*=2) {
+            const uint64_t target=report.before-report.before/divisor;
+            if(target>=report.before) continue;
+            DirectPlan(c,m,true);
+            if(TryGlobalTarget(c,m,target)) {
+                const auto after=ResourcePeak(c,m);
+                if(after<report.after) {report.after=after;report.policy=2;}
+                break;
             }
         }
-        if (bestMove) {
-            const Path alt = Read(m.paths+f*c.maxPaths+bestPath);
-            m.loads[base.resource0] -= bestMove;
-            if (base.resource1 != base.resource0) m.loads[base.resource1] -= bestMove;
-            m.loads[alt.resource0] += bestMove;
-            if (alt.resource1 != alt.resource0) m.loads[alt.resource1] += bestMove;
-            Store(m.choices+f, Choice{bytes - bestMove, bestMove, bestPath});
-            if (s == c.rank) { m.state->relayBytes += bestMove; ++m.state->relayFlows; }
+        // Rebuild only the selected complete plan; no partial trial is published.
+        if(report.policy!=2) {
+            DirectPlan(c,m,true);
+            if(report.policy==1) HalfPlan(c,m);
+        }
+        report.accepted=report.policy!=0;
+        for(uint32_t s=0;s<c.world;++s) for(uint32_t d=0;d<c.world;++d) {
+            const auto x=Read(m.choices+uint64_t(s)*c.world+d);
+            if(x.relayBytes) {
+                ++report.moves;
+                if(s==c.rank) {m.state->relayBytes+=x.relayBytes;++m.state->relayFlows;}
+            }
         }
     }
+    if(stats) Store(stats,report);
     if (!m.state->error) {
         const uint64_t own = m.matrix[uint64_t(c.rank) * pitch + c.rank];
         for (uint64_t i = 0; i < own; ++i)

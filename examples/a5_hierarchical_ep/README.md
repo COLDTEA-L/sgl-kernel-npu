@@ -24,7 +24,7 @@ Combine 专用 AIV：
 
 首副本归属：目标逻辑组等于源 rank 所在组时，首副本留在源 rank，即使源 rank 没有选中专家；其他组仍以该 token 在该组的第一个选中专家 rank 为 primary。因此 EP8 / group-size=8 的 hot（所有专家在 rank 0）在 Dispatch 阶段 2 形成 `1..7 → 0`，Combine 阶段 1 形成 `0 → 1..7`，可以搜索同节点 L0+L1。此前将本组首副本也发给 rank 0，导致流量落在不规划的阶段，是 hot 零分流的原因；不能由此推断 L1 与 L0 共用同一资源。
 
-该规则不依赖 world=8，EP32 的本组流量同样适用，远端组的去重/归并保持不变。EP8 的 group-size<8 是逻辑分组功能测试：跨逻辑组的首副本仍走基础路径，不等同 group-size=8 的性能测试。修正没有增加下发、计数轮次或 gate；仍保留两阶段 pack/归并与自拷贝。L1 路径可用或有分流都不等于端到端必然加速；多个 hot 流共享 L1 RX/TX，当前 25%/50%/75% 贪心比例不是联合最优分配，须分别报告分流与实测时延。
+该规则不依赖 world=8，EP32 的本组流量同样适用，远端组的去重/归并保持不变。EP8 的 group-size<8 是逻辑分组功能测试：跨逻辑组的首副本仍走基础路径，不等同 group-size=8 的性能测试。修正没有增加下发、计数轮次或 gate；仍保留两阶段 pack/归并与自拷贝。L1 路径可用或有分流都不等于端到端必然加速；多个 hot 流共享 L1 RX/TX，当前采用本机完整计划的峰值比较，须分别报告模型收益与实测时延。
 
 两个 AIV 入口有各自的 pack/归并顺序；共用编译内联函数，以及同一 CCU 字节传输构建函数。初始化注册两个固定握手程序，运行时每个算子只启动其中一个。这种代码/资源复用不会增加算子调用或 Host 下发。
 
@@ -50,7 +50,7 @@ helper 使用最终目标地址的 EID Write，不分配应用层 relay payload 
 | metadata 通信 | Dispatch 两轮全 EP 计数；Combine 默认零计数交换 + 一轮 64B/rank 预算/错误控制，尚未压成节点摘要 |
 | AIV 并行 | Dispatch / Combine 独立配置 1/2/4/8/16 blocks，默认 1/1；不增加 kernel 启动 |
 | planner 放置 | 每 rank 的 AIV 重放本物理节点相同的选择过程；不搜索其他节点的流 |
-| planner 范围 | 当前物理节点的有向卡对 × 已验证候选 × 3 个分流比例；实际字节数取当前阶段 dtype |
+| planner 范围 | 比较 direct、固定 50% 候选及最多 6 个本机目标；实际字节数取当前阶段 dtype |
 | 批量传输 | 多 peer payload 在等待完成之前发起；不存在 Host 逐 peer Submit/Wait |
 | 背景预算 | 调用方提供的同窗 TX/RX 字节数；不是硬件流量计的自动采集 |
 | 额外量化 | BF16 输入转 MXFP8 时仍调用独立官方量化算子；预量化输入不增加量化下发 |
@@ -60,6 +60,20 @@ helper 使用最终目标地址的 EID Write，不分配应用层 relay payload 
 本轮加入计数复用及多核 Pack/Expand/归并。core 0 准备路由描述符、计数和归并索引，数据工作按互不重叠的 512B 输出区间分给全部 blocks；归并保持固定贡献顺序，不用浮点原子操作。描述符准备与 planning 仍为单核，复制和归并仍有标量循环；两个阶段仍有明确边界，没有 token tile 流水或通信与专家 GEMM 的重叠。**不能根据两次启动声称已经复现模拟器约 18% 的收益。** 应先测 direct-only 对 multipath，再与生产算子做同 dtype、同路由、同计时范围对照。
 
 Python 适配器为处理 torch_npu host task queue，会同步 producer 并分配输出，适合正确性验证。`benchmark_fused.py` 预分配并直接调用 C API，分别报告 ACL event 与 Host enqueue+等待时间；不把初始化、量化或假专家计算算进通信微基准。真实模型性能仍需要计入这些部分。
+
+## 动态选路：本机瓶颈与 50% 候选
+
+当前阶段的计数、dtype 字节数和 TX/RX 背景预算组成资源负载。规划目标是**当前物理机器**所有本地 L0 有向边及 L1 TX/RX 资源的最大 `Time(load, capacity)`，不受其他机器无关瓶颈否决。固定跨机流量占用本机 TX/RX 的部分仍计费；只改变本机内的可选路径。
+
+每次比较全 direct、固定 50% 候选和有界动态目标。固定候选按目录第一个合法 alternate 分出半数（向下对齐 64B），无候选的流保留 direct；它是当前真实目录上的对照，**不是模拟器八独立端口表的复现**。动态搜索依次尝试基线峰值的 50%、75%、87.5%、93.75%、96.875%、98.4375%，为本机所有流共同分配路径与字节，只有完整方案降低峰值并优于固定候选才替换。失败的部分方案不发布；最终峰值不高于 direct 或固定候选。确定性、有界搜索不保证全局最优；搜索失败不证明不存在更优方案。
+
+`execution_metrics()` 新增 `model_peak_before/after`、`half_split_peak`、`selected_policy`（0 direct / 1 固定半分 / 2 动态）、`plan_accepted`、`node_alternate_flows`。它们是本机聚合指标，同机各 rank 相同，不能跨 rank 累加。峰值是归一化服务量，不是微秒；不包含 AIV 规划、pack/归并或握手时间。实际净收益仍用第 6 步测量。
+
+**端口边界：** 当前 L1 使用 rank graph 的聚合 EndpointDesc（现场所称 pgeid），无指定组内物理成员口的参数。每卡只有一个共享 L1 TX/RX 资源槽，初始容量 1000；七个 peer channel 不代表七份独立带宽。旧 EP8 `a5_ccu_graph_l1_policy.py` 同样采用 `shared_endpoint_group_conservative_1x`，并标记 `physical_single_port_verified=False`。此版不尝试构造 graph 外单口 EID，不要求 hot 实现性能收益；hot 只作为正确性、资源竞争及回退用例。正常 spread 与后续真实路由是性能重点。
+
+聚合端点可以利用多路径带宽；不可选成员口不等于无法加速。后续容量标定应测同一端点组的单流、多 peer 并发、fan-in/fan-out 和双向吞吐，统一计入共享 TX/RX，不能将每条 channel 的单测吞吐相加。当前 runtime 仍将全部容量初始化为 1000，尚无实测聚合容量输入接口；不要通过改大常量宣称获得收益。校准后保留 direct / 50% / 动态三个候选，跨机基流量作为本组已占用预算。
+
+MoonEP 对比模拟的 50%/50% 档有 16.01% 算子降幅（额外取数预算下 15.74%），但使用 eight-port/seed 17、每有向边 50 GB/s 及流水/成本假设。它支持保留分流候选，不能作为当前聚合端点实现的收益下界。参考模拟仓库 `experiments/moonep-server/README.md`。
 
 ## EP 与 dtype
 

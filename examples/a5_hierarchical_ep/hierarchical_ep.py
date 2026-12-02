@@ -50,10 +50,12 @@ class HierarchicalEP:
         self.lib.hep_set_direct_only.argtypes = [p, u]
         self.lib.hep_execution_metrics.argtypes = [p, p]
         self.lib.hep_execution_metrics_v2.argtypes = [p, p]
+        self.lib.hep_execution_metrics_v3.argtypes = [p, p]
         self.lib.hep_configure.argtypes = [p, u, u, u]
         dies = normalize_dies(dies, self.world)
         if any(len(v) != self.world for v in (groups, nodes, dies)):
             raise ValueError("topology arrays must have WORLD_SIZE entries")
+        self.plan_node = nodes[self.rank]
         arrays = [(u*self.world)(*v) for v in (groups, nodes, dies)]
         roots = []
         for _ in range(2):
@@ -199,9 +201,13 @@ class HierarchicalEP:
                 if rows[6*p+1] or rows[6*p+2]]
 
     def execution_metrics(self):
-        data = (C.c_uint64*17)()
-        self._check(self.lib.hep_execution_metrics_v2(self.handle, data))
+        data = (C.c_uint64*23)()
+        self._check(self.lib.hep_execution_metrics_v3(self.handle, data))
         return dict(plan_calls=data[0], metadata_rounds=data[1], payload_rounds=data[2],
                     plan_phase=data[3], relay_bytes=list(data[4:8]), relay_flows=list(data[8:12]),
                     count_rounds=data[12], control_rounds=data[13], cached_phases=data[14],
-                    metadata_sent_bytes=data[15], aiv_blocks=data[16])
+                    metadata_sent_bytes=data[15], aiv_blocks=data[16],
+                    model_peak_before=data[17], model_peak_after=data[18],
+                    plan_accepted=data[19], node_alternate_flows=data[20],
+                    half_split_peak=data[21], selected_policy=data[22],
+                    plan_scope="physical_node", plan_node=self.plan_node)

@@ -1,3 +1,13 @@
+# 本机全局目标与固定半分候选（2026-12-02）
+
+替换逐流局部改进：在同一物理节点内联合分配，比较全 direct、实际目录固定 50% 候选及最多六个目标。只有完整计划严格降低本机资源峰值才采用；不能比固定半分候选更差。跨机固定流量及背景计入本机 TX/RX，远端其他节点的瓶颈不否决本机改善。不新增 kernel、metadata 轮次或 gate。
+
+CPU 模型覆盖 EP8/16/32/64/128、两方向、共享 L1、动态 helper、固定跨机负载、背景预算、随机资源和字节守恒。无背景七条等量 hot 流的模型峰值降幅为 12.5%，不是硬件收益。已在无卡 `cam_lyw_92` / CANN 9.2 完成全构建、ABI 检查、目标 dtype CPU suite、GLOBAL_PLAN_SUITE；新规划测试另经 ASan/UBSan 通过。Python 语法与 shell 语法检查通过。未执行本版 NPU 测试。上卡步骤见 FUSED_VALIDATION 第 4b；CANN 9.3.0 无版本限制。
+
+当前及旧 EP8 graph 路径均使用共享聚合端点，代码不提供独立成员端口选择；不要求 hot 的性能收益。模拟器 MoonEP 50%/50% 档的 16.01%/15.74% 使用独立端口和流水假设，不构成当前实现的实测保底。后续以 spread 和真实路由为性能重点；真实路由适配尚未包含在本次提交。
+
+旧记录中的 25%/50%/75% 逐流策略仅描述历史版本。
+
 # 本组首副本归属与 hot L1（2026-12-02）
 
 用户报告 `4f3cadc` 已在硬件完成至文档第 6 步，spread 出现分流，hot alternate_flows=0。源码确认问题在路径搜索之前：旧本组 primary 也取首个专家 rank，hot 的跨卡 payload 位于 DispatchPrimary/CombineReturn，而 NeedsMultipath 只允许 DispatchExpand/CombinePrimary；后两阶段只剩自拷贝。L0 有向 rank 对资源与 L1 TX/RX 资源在 Catalog 中分开编号，不能把零分流归因于它们使用了同一资源。

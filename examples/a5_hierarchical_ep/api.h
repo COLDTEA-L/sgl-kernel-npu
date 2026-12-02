@@ -45,6 +45,11 @@ int hep_configure(void* handle, uint32_t dispatch_aiv, uint32_t combine_aiv, uin
 // First 12 words as above, then count_rounds, control_rounds, cached_phases,
 // metadata_sent_bytes (excluding self/control notifications), aiv_blocks.
 int hep_execution_metrics_v2(void* handle, uint64_t* seventeen_words);
+// First 17 words unchanged, then NODE-wide resource-model peak before/after,
+// accepted flag, node-wide alternate flow count, fixed-half candidate peak,
+// selected policy (0=direct, 1=fixed half, 2=dynamic target). Scores are
+// normalized service units, NOT measured microseconds. Same within each node.
+int hep_execution_metrics_v3(void* handle, uint64_t* twenty_three_words);
 // Diagnostic only: 1..64 local XN/CKE/echo handshakes in one AIV+CCU launch.
 // Requires HEP_DEBUG_WAIT_POLLS and a fresh handle; afterwards only close it
 // on success, or terminate processes on failure. Status uses the State layout:

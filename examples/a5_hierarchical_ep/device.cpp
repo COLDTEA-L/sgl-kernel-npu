@@ -137,7 +137,7 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
     }
     const bool planning=hep::NeedsMultipath(m.state->phase);
     const auto beforeBytes=m.state->relayBytes,beforeFlows=m.state->relayFlows;
-    hep::Plan(c,m,planning&&!d.directOnly);
+    hep::Plan(c,m,planning&&!d.directOnly,planning?&Metrics(d)->plan:nullptr);
     if(planning) {
         Metrics(d)->planCalls=d.directOnly?0:1;Metrics(d)->planPhase=m.state->phase;
         hep::CopyBytes(reinterpret_cast<__gm__ uint8_t*>(d.arena+d.layout.lastChoices),

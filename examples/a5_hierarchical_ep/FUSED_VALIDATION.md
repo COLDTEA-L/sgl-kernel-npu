@@ -27,7 +27,7 @@ bash build.sh 2>&1 | tee logs/build_fused_cann93.log
 
 不强制安装 9.2.0，不混用它的头文件或二进制。保存 `bisheng --version`、torch/torch_npu 版本、实际 CANN 路径、driver 版本和 git SHA。先检查卡空闲；不能仅凭 rc=7 就断定资源被其他程序占用。
 
-必须出现 `CHANNEL_PROTOCOL_PASS`、`COUNT_CACHE_PASS`、`PARALLEL_SUITE_PASS`、`STAGE_POLICY_PASS`、`CPU_SUITE PASS`、`ABI_CHECK PASS`、`BUILD PASS`；安装了 CPU torch 时还应有 `TORCH_BF16_ORACLE_PASS`。CPU 默认覆盖 BF16/BF16、MXFP8/BF16 与 EP32 语义。FP32 API 保留，只有主动设置 `HEP_TEST_LEGACY_FP32=1` 才增加其离线回归。
+必须出现 `GLOBAL_PLAN_SUITE_PASS scope=physical_node`、`CHANNEL_PROTOCOL_PASS`、`COUNT_CACHE_PASS`、`PARALLEL_SUITE_PASS`、`STAGE_POLICY_PASS`、`CPU_SUITE PASS`、`ABI_CHECK PASS`、`BUILD PASS`；安装了 CPU torch 时还应有 `TORCH_BF16_ORACLE_PASS`。CPU 默认覆盖 BF16/BF16、MXFP8/BF16 与 EP32 语义。FP32 API 保留，只有主动设置 `HEP_TEST_LEGACY_FP32=1` 才增加其离线回归。
 
 编译通过没有实际执行 CCU 注册程序。下面的第 2 步是必需的。
 
@@ -296,6 +296,23 @@ hot 性能用第 6 步命令加 `--pattern hot --tokens 256`，保留 `--enable-
 
 本节针对物理单节点、group-size=8；group-size<8 的跨逻辑组首副本仍走基础路径。EP32 CPU 通过仅验证本组/远端组规则和数值，真实跨机仍待第 8 步。
 
+### 4b. 本机完整计划与固定 50% 候选比较
+
+本次更新按第 1 步编译、第 2 步短功能回归，再运行本节。`HEP_EXECUTION_PROFILE` 应有 `node_global_target_planner=1`。CPU 新增 EP8/16/32/64/128 的双向规划、字节守恒、同机一致性、固定跨机负载、背景竞争和整计划回退检查；这不是多机硬件验证。
+
+复用第 4 步的 L1 命令及第 5 步 direct 对照；先不传 helper manifest，BF16/BF16 和 MXFP8/BF16 各测。默认 spread/hot/local 都做数值回归，但 **hot 不再要求性能收益**，无需为 hot 独立成员口映射继续投入调试。第 4a 的 100 轮可用作压力回归，不是本版性能门槛。
+
+`test_distributed.py` 已在计时外自动校验：
+
+- 同机各 rank 的 `model_peak_before/after`、`half_split_peak`、`selected_policy` 和节点分流数一致。
+- 采用分流时 `after < before`，且 `after <= half_split_peak`；拒绝时全 direct、`after == before`。
+- 本机各 rank 实际发布的分流行数之和等于 `node_alternate_flows`，不能将后者再累加。
+- `selected_policy` 为 0/1/2，分别表示 direct/固定半分/动态目标；固定候选按实际目录首个合法 alternate，非模拟器独立端口映射。
+
+无背景、仅一个共享 L1 TX/RX、七条等量 hot 流的 CPU 模型中，新版每流分出 1/8、本机峰值下降 12.5%；该值只解释模型回归，不能作为硬件吞吐或端到端收益指标。大背景下允许全部 direct。`plan_calls=1` 表示执行过评估，不等于接受了分流。
+
+完成正确性后执行第 6/6a，先以 spread 为主。保留原始样本及模型指标；若模型下降而实测无收益，检查实际聚合端点带宽、AIV 数据处理/规划和同步开销，不为获得正数修改端口容量。`benchmark_fused.py` 的 `node_plans` 是最终 Combine 的模型快照；两个方向分别用功能测试的 `dispatch_metrics/combine_metrics` 验证。新增 `combine_direct_bytes/combine_alternate_bytes`，避免把 direct 基线的 `alternate_flows=0` 误读为“没有 direct 数据”。
+
 ## 5. 强制 direct 的同执行器正确性对照
 
 ```bash
@@ -318,7 +335,7 @@ timeout --kill-after=15s 1200s torchrun --standalone --nproc_per_node=8 benchmar
   --require-multipath --warmup 10 --iterations 100 --output logs/bench_mxfp8_t64.json
 ```
 
-随后对 BF16/BF16 重复；tokens 至少覆盖 8、64、256，pattern 覆盖 spread/hot/local。EP8/group-size=8 的 hot 现在应按第 4a 步验证 L1 分流，并保留 `--require-multipath`；local 没有跨卡 payload，去掉此要求。L1 高背景预算场景也应去掉此要求。
+随后对 BF16/BF16 重复；tokens 至少覆盖 8、64、256，性能优先覆盖 spread，hot/local 可作可选对照。hot 不要求正收益；local 没有跨卡 payload，去掉 `--require-multipath`。L1 高背景预算场景也应去掉此要求。
 
 输出每轮最慢 rank 的 Dispatch、Combine、两者合计的 ACL event 时间，以及 Host enqueue+同步的 wall time，汇总 P50/P90/mean。`latency_reduction_pct` 大于 0 才表示缩短，负值必须原样保留。零 alternate 不能称作多路径性能测试成功。
 
@@ -343,7 +360,7 @@ bash benchmark_aiv_sweep.sh --dies "$DIE_MAP" --group-size 8 \
 
 CSV 分别比较：同 policy/计数模式的 1 核基线（`aiv1_pair_reduction_pct`）、同核数/policy 的关闭计数复用基线（`reuse_combine_reduction_pct`）、同核数/计数模式的 direct 基线（`multipath_pair_reduction_pct`）。数值为 ABBA 两次 P50 的均值所算的降幅，负数原样保留；缺少基线留空。三列不能直接相加。
 
-tokens=8/64/256、spread/hot/local 分别运行独立目录；EP8/group-size=8 的 hot 应先通过第 4a 并要求 alternate，local 或高背景预算不强制 alternate。先从对称扫描选候选档，再用 `benchmark_fused.py --dispatch-aiv 4 --combine-aiv 8 ... --output ...` 等独立配置微调，不能仅用单个负载选全局默认值。结合 msprof 检查实际 block 数和同步开销；更多核可能反而变慢。
+tokens=8/64/256 分别运行独立目录，性能先测 spread，hot/local 为可选对照；EP8/group-size=8 的 hot 应先通过第 4a 并要求 alternate，local 或高背景预算不强制 alternate。先从对称扫描选候选档，再用 `benchmark_fused.py --dispatch-aiv 4 --combine-aiv 8 ... --output ...` 等独立配置微调，不能仅用单个负载选全局默认值。结合 msprof 检查实际 block 数和同步开销；更多核可能反而变慢。
 
 ## 7. 无跨机环境时可完成的 EP32 检查
 
