@@ -35,6 +35,13 @@ int hep_synchronize(void* handle, uint64_t* status_eight_words);
 // Diagnostic only, after completion: world rows of peer/direct/alternate/path/kind/helper.
 int hep_debug_plan(void* handle, uint64_t* six_words_per_peer);
 // Set before first Dispatch. Same execution engine, force all payloads direct.
+// Traffic-matrix communication test only. rowCounts[d]/colCounts[d] are the
+// exact per-edge record counts for this rank; nothing is packed or reduced.
+// The runtime runs count exchange -> Plan -> XN/CKE publish -> one CCU
+// rendezvous using the single-stage programme registered for this purpose.
+int hep_matrix_transfer(void* handle, void* stream, const uint32_t* rowCounts,
+    const uint32_t* colCounts, uint64_t recordBytes, const void* payload,
+    uint64_t payloadBytes, uint32_t directOnly);
 int hep_set_direct_only(void* handle, uint32_t value);
 // Diagnostic after completion: plan_calls, metadata_rounds, payload_rounds,
 // plan_phase, relay_bytes[4], relay_flows[4]. Phases are 0..3 in execution order.

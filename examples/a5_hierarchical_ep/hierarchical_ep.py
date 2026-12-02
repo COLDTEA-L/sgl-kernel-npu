@@ -48,6 +48,8 @@ class HierarchicalEP:
         self.lib.hep_close.argtypes = [p]
         self.lib.hep_mailbox_probe.argtypes = [p, p, u, p]
         self.lib.hep_set_direct_only.argtypes = [p, u]
+        # Traffic-matrix communication test entry (no packing / no reduction).
+        self.lib.hep_matrix_transfer.argtypes = [p, p, p, p, C.c_uint64, p, C.c_uint64, u]
         self.lib.hep_execution_metrics.argtypes = [p, p]
         self.lib.hep_execution_metrics_v2.argtypes = [p, p]
         self.lib.hep_execution_metrics_v3.argtypes = [p, p]

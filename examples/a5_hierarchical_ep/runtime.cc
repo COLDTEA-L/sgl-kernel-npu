@@ -54,6 +54,84 @@ struct KernelConfig {
 // only one profile. They fix metadata/gate sequencing at registration; runtime
 // routing, byte counts and helper choices still come from the AIV via XN.
 // All independent writes are issued before waiting on any peer's completion.
+// Single-stage transfer used ONLY by the traffic-matrix communication test.
+// A matrix row/column pair is already the full per-edge record count, so the
+// test needs exactly one rendezvous: address exchange, then payload. The
+// production programmes stay two-phase (see TransferBatch) and are untouched.
+// Reusing TransferBatch with one Exchange would make the CCU block on a gate
+// that the host never fires, so this is a separate registered programme.
+CcuResult TransferSingleStage(CcuKernelArg opaque) {
+    const auto& k=*static_cast<const KernelConfig*>(opaque);
+    const auto c=k.config;
+    ccu::Event gate(k.gate);
+    ccu::Variable epoch(k.variables,hep::Epoch),done(k.variables,hep::Done);
+    ccu::Variable errorStatus(k.variables,hep::ErrorStatus);
+    struct Slot {
+        ccu::Variable source,receive,direct,relay,path;
+        ccu::Variable remoteAddress,remoteError;
+        ccu::LocalAddr src,altSrc;
+        ccu::RemoteAddr dst,altDst;
+        ccu::Event directDone,relayDone;
+        Slot(CcuVariableHandle variables,uint32_t peer,ChannelHandle channel)
+          : source(variables,hep::PeerSlot(peer,hep::SourceAddress)),
+            receive(variables,hep::PeerSlot(peer,hep::ReceiveAddress)),
+            direct(variables,hep::PeerSlot(peer,hep::DirectBytes)),
+            relay(variables,hep::PeerSlot(peer,hep::RelayBytes)),
+            path(variables,hep::PeerSlot(peer,hep::PathIndex)),
+            remoteAddress(ccu::GetResByChannel<ccu::Variable>(channel,0)),
+            remoteError(ccu::GetResByChannel<ccu::Variable>(channel,1)) {}
+    };
+    std::vector<std::unique_ptr<Slot>> slots(c.world);
+    for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
+        slots[p]=std::make_unique<Slot>(k.variables,p,k.peers->at(p).channels.at(0));
+    ccu::Variable failed;
+    // Single-stage has no metadata rendezvous, so only address/payload CKEs.
+    const uint32_t addressNotify=hep::channel::AddressAndError,payloadNotify=hep::channel::Payload;
+    EMIT(ccu::EventWait(gate));
+    // Address rendezvous: the payload must not start until the peer knows where
+    // to put it. This is the same CKE/bit layout the production path uses.
+    for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
+        EMIT(ccu::WriteVariableWithNotify(k.peers->at(p).channels[0],slots[p]->receive,0,
+            addressNotify,hep::channel::AddressMask));
+    for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
+        EMIT(ccu::WriteVariableWithNotify(k.peers->at(p).channels[0],errorStatus,1,
+            addressNotify,hep::channel::ErrorMask));
+    failed=0;
+    for(uint32_t p=0;p<c.world;++p) {
+        if(p==c.rank) { CCU_IF(errorStatus != 0) {failed=errorStatus;} }
+        else {
+            EMIT(ccu::NotifyWait(k.peers->at(p).channels[0],addressNotify,
+                hep::channel::AddressAndErrorMask));
+            CCU_IF(slots[p]->remoteError != 0) {failed=slots[p]->remoteError;}
+        }
+    }
+    for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
+        auto& v=*slots[p]; const auto& channels=k.peers->at(p).channels;
+        CCU_IF(failed != 0) {v.direct=0;v.relay=0;}
+        v.src.addr=v.source; v.src.token=k.token;
+        v.dst.addr=v.remoteAddress; v.dst.token=k.arenasAndTokens->at(2*p+1);
+        v.altSrc.addr=v.source; v.altSrc.addr+=v.direct; v.altSrc.token=k.token;
+        v.altDst.addr=v.remoteAddress; v.altDst.addr+=v.direct; v.altDst.token=v.dst.token;
+        CCU_IF(v.direct != 0) { EMIT(ccu::Write(channels[0],v.dst,v.src,v.direct,v.directDone)); }
+        for(uint64_t route=1;route<channels.size();++route) {
+            CCU_IF(v.path == route) { CCU_IF(v.relay != 0) {
+                EMIT(ccu::Write(channels[route],v.altDst,v.altSrc,v.relay,v.relayDone));
+            }}
+        }
+    }
+    for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
+        auto& v=*slots[p];
+        CCU_IF(v.direct != 0) { EMIT(ccu::EventWait(v.directDone)); }
+        CCU_IF(v.relay != 0) { EMIT(ccu::EventWait(v.relayDone)); }
+        EMIT(ccu::NotifyRecord(k.peers->at(p).channels[0],payloadNotify));
+    }
+    for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
+        EMIT(ccu::NotifyWait(k.peers->at(p).channels[0],payloadNotify));
+    errorStatus=failed;
+    done=epoch;
+    return CcuResult::CCU_SUCCESS;
+}
+
 CcuResult TransferBatch(CcuKernelArg opaque) {
     const auto& k=*static_cast<const KernelConfig*>(opaque);
     const auto c=k.config;
@@ -309,7 +387,7 @@ struct Runtime {
     ThreadHandle thread=0;
     aclrtStream routeStream=nullptr, spareStream=nullptr, setupStream=nullptr, callerStream=nullptr;
     std::vector<Peer> peers;
-    CcuKernelHandle fullCountsKernel=0,cachedCombineKernel=0;
+    CcuKernelHandle fullCountsKernel=0,cachedCombineKernel=0,singleStageKernel=0;
     std::vector<uint64_t> xnAddresses;
     uint64_t token=0, sequence=0;
     int32_t deviceId=-1;
@@ -535,6 +613,18 @@ struct Runtime {
             uint32_t count=0;CHECK(HcommCcuGetTaskArgsNum(*handle,&count));
             Require(count==0,"dynamic plan must come from XN");
         }
+        {
+            // Matrix-test programme: one rendezvous only. Registered in its own
+            // round; the production kernels above are unaffected.
+            KernelConfig config{variables,gate,traceVariables,false,token,device.arena,c,device.layout,&peers,&addresses};
+            const void* args[]={&config};
+            CHECK(HcommCcuKernelRegisterStart(instance));
+            CHECK(HcommCcuKernelRegister(instance,die,"HierarchicalEpSingleStage",
+                reinterpret_cast<const void*>(TransferSingleStage),args,1,&singleStageKernel));
+            CHECK(HcommCcuKernelRegisterEnd(instance));
+            uint32_t count=0;CHECK(HcommCcuGetTaskArgsNum(singleStageKernel,&count));
+            Require(count==0,"dynamic plan must come from XN");
+        }
         for(uint32_t i=0;i<hep::XnCount;++i) {
             uint64_t address=0;CHECK(HcommCcuVariableGetAddr(variables,i,&address));
             Require(address==device.xn[i],"shared control XN mapping changed during registration");
@@ -744,6 +834,49 @@ extern "C" int hep_record_bytes(void* handle,uint64_t* sizes) {
     API_END
 }
 
+extern "C" int hep_matrix_transfer(void* handle,void* stream,const uint32_t* rowCounts,
+    const uint32_t* colCounts,uint64_t recordBytes,const void* payload,uint64_t payloadBytes,
+    uint32_t directOnly) {
+    // Traffic-matrix communication test: the caller supplies the exact per-edge
+    // record counts (rowCounts[d] = records this rank sends to d). Nothing is
+    // packed, expanded or reduced; this drives count exchange -> Plan ->
+    // XN/CKE publish -> CCU transfer with the single-stage programme.
+    API_BEGIN
+    Require(handle&&stream&&rowCounts&&colCounts,"null matrix-transfer argument");
+    auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);r.Bind(stream);
+    Require(!r.probeOnly,"mailbox probe consumes this handle; close it and create a fresh runtime");
+    auto& c=r.device.config;
+    Require(payloadBytes<=c.capacity*recordBytes,"payload exceeds send capacity");
+    for(uint32_t d=0;d<c.world;++d) {
+        Require(uint64_t(rowCounts[d])*recordBytes<=payloadBytes,
+                "row records exceed the provided payload");
+        Require(colCounts[d]<=c.capacity,"column records exceed receive capacity");
+    }
+    r.device.directOnly=directOnly?1U:0U;
+    // Publish this rank's send counts. The Matrix is exchanged by the CCU
+    // metadata round below, exactly as the production path does.
+    {
+        std::vector<uint64_t> counts(hep::CountPitch(c),0);
+        for(uint32_t d=0;d<c.world;++d) counts[d]=rowCounts[d];
+        CHECK(aclrtMemcpy(r.Pointer(r.device.layout.counts),counts.size()*8,counts.data(),
+            counts.size()*8,ACL_MEMCPY_HOST_TO_DEVICE));
+    }
+    CHECK(aclrtMemcpy(r.Pointer(r.device.layout.send),payloadBytes,payload,payloadBytes,
+        ACL_MEMCPY_HOST_TO_DEVICE));
+    // The AIV producer exchanges counts, runs Plan() and publishes the per-peer
+    // address/byte/path command variables, then fires the gate once. The CCU
+    // programme above performs a single rendezvous and transfer.
+    Require(r.sequence<=UINT64_MAX-4,"sequence exhausted; recreate runtime");
+    hep_matrix_launch(stream,r.device,recordBytes);
+    CHECK(HcommCcuKernelLaunch(r.thread,r.singleStageKernel,nullptr,0));
+    r.sequence+=4;
+    r.Sync(stream);
+    hep::State state{};
+    CHECK(aclrtMemcpy(&state,sizeof(state),r.Pointer(r.device.layout.state),sizeof(state),
+        ACL_MEMCPY_DEVICE_TO_HOST));
+    Require(state.error==0,"matrix transfer reported a device error");
+    API_END
+}
 extern "C" int hep_set_direct_only(void* handle,uint32_t value) {
     API_BEGIN
     Require(handle&&value<=1,"invalid direct-only policy");

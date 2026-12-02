@@ -25,5 +25,6 @@ struct CombineArgs { uint64_t input, background, output; uint32_t weighted; };
 extern "C" void hep_dispatch_fused_launch(void*, hep::Device, hep::DispatchArgs, uint64_t);
 extern "C" void hep_combine_fused_launch(void*, hep::Device, hep::CombineArgs, uint64_t);
 extern "C" void hep_init_launch(void*, hep::Device);
+extern "C" void hep_matrix_launch(void*, hep::Device, uint64_t);
 
 extern "C" void hep_mailbox_probe_launch(void*, hep::Device, uint32_t);
