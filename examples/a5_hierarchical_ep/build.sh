@@ -52,6 +52,12 @@ g++ -std=c++17 -O2 -fPIC -shared -Wall -Wextra -Werror \
   -Wl,-rpath,'$ORIGIN' -Wl,-rpath,"${cann_root}/lib64" -o "${output_dir}/libhierarchical_ep.so"
 python3 - "${output_dir}/libhierarchical_ep.so" <<'PY'
 import ctypes, sys
+import re, subprocess
+symbols = subprocess.check_output(['nm', '-D', '--undefined-only', sys.argv[1]], text=True)
+unsupported_sub = re.findall(r'\bCcu\w*Sub\w*', symbols)
+if unsupported_sub:
+    raise RuntimeError(f'CCU SUB imports rejected by CANN 9.3 GetInstrCount: {unsupported_sub}')
+print('CCU_GRAPH_ABI_PASS no_sub_imports=1 (no CCU registration or NPU execution)')
 library = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
 for name in ('hep_create', 'hep_dispatch', 'hep_create_v2', 'hep_dispatch_v2',
              'hep_matrix_prepare', 'hep_matrix_run', 'hep_matrix_run_mode', 'hep_matrix_read',

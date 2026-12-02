@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <limits>
@@ -30,12 +31,33 @@
 namespace ccu = AscendC::ccu;
 namespace {
 thread_local std::string lastError;
+// Build-time diagnostics only: no extra CCU instructions or device polling.
+thread_local const char* buildStage="not_entered";
+thread_local uint32_t buildPhase=UINT32_MAX;
+thread_local uint32_t buildRank=UINT32_MAX;
+thread_local const char* buildProfile="unknown";
+bool TraceBuild() {
+    const char* value=std::getenv("HEP_DEBUG_CCU_BUILD");
+    return value && std::strcmp(value,"1")==0;
+}
+void BuildStage(const char* stage) {
+    buildStage=stage;
+    if(TraceBuild()) {
+        std::fprintf(stderr,"HEP_CCU_BUILD_STAGE rank=%u profile=%s phase=%u stage=%s\n",buildRank,buildProfile,buildPhase,stage);
+        std::fflush(stderr);
+    }
+}
+void EmitFailure(CcuResult result,const char* operation) {
+    std::fprintf(stderr,"HEP_CCU_EMIT_FAIL phase=%u stage=%s rc=%d operation=%s\n",
+        buildPhase,buildStage,int(result),operation);
+    std::fflush(stderr);
+}
 void Check(long code, const char* where) {
     if (code) throw std::runtime_error(std::string(where) + " rc=" + std::to_string(code));
 }
 void Require(bool yes, const char* why) { if (!yes) throw std::runtime_error(why); }
 #define CHECK(x) Check(static_cast<long>(x), #x)
-#define EMIT(x) do { auto result = (x); if (result != CcuResult::CCU_SUCCESS) return result; } while (0)
+#define EMIT(x) do { auto result = (x); if (result != CcuResult::CCU_SUCCESS) { EmitFailure(result,#x); return result; } } while (0)
 #define API_BEGIN try {
 #define API_END } catch (const std::exception& e) { lastError=e.what(); return -1; } return 0;
 
@@ -58,7 +80,8 @@ struct KernelConfig {
 // only one profile. They fix metadata/gate sequencing at registration; runtime
 // routing, byte counts and helper choices still come from the AIV via XN.
 // All independent writes are issued before waiting on any peer's completion.
-CcuResult TransferBatch(CcuKernelArg opaque) {
+CcuResult TransferBatchBody(CcuKernelArg opaque) {
+    BuildStage("shared_variables");
     const auto& k=*static_cast<const KernelConfig*>(opaque);
     const auto c=k.config;
     ccu::Event gate(k.gate);
@@ -95,9 +118,12 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
             remoteError(ccu::GetResByChannel<ccu::Variable>(channel,1)) {}
     };
     std::vector<std::unique_ptr<Slot>> slots(c.world);
+    BuildStage("peer_slots");
     for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
         slots[p]=std::make_unique<Slot>(k.variables,p,k.peers->at(p).channels.at(0));
+    BuildStage("self_copy_resources");
     CcuSelfCopy selfCopy;
+    BuildStage("self_copy_command_variables");
     ccu::Variable selfSource(k.variables,hep::PeerSlot(c.rank,hep::SourceAddress));
     ccu::Variable selfReceive(k.variables,hep::PeerSlot(c.rank,hep::ReceiveAddress));
     ccu::Variable selfChunks(k.variables,hep::SelfChunks);
@@ -105,6 +131,8 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
         ccu::Variable(k.variables,hep::SelfGo1),ccu::Variable(k.variables,hep::SelfGo2),ccu::Variable(k.variables,hep::SelfGo3)};
     ccu::LocalAddr selfSrc,selfDst;
     for(uint32_t phase=0;phase<k.stages;++phase) {
+        buildPhase=phase;
+        BuildStage("metadata_and_gates");
         const uint32_t readyNotify=hep::channel::Ready,metaNotify=hep::channel::Metadata,
             addressNotify=hep::channel::AddressAndError,payloadNotify=hep::channel::Payload;
         mark(phase,2);
@@ -143,6 +171,7 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
             mark(phase,9);EMIT(ccu::EventWait(gate));
             sawEpoch();mark(phase,10);
         }
+        BuildStage("address_and_error");
         for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
             mark(phase,11,p);
             EMIT(ccu::WriteVariableWithNotify(k.peers->at(p).channels[0],slots[p]->receive,0,addressNotify,hep::channel::AddressMask));
@@ -163,6 +192,7 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
                 CCU_IF(slots[p]->remoteError != 0) {failed=slots[p]->remoteError;}
             }
         }
+        BuildStage("remote_payload");
         for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
             auto& v=*slots[p]; const auto& channels=k.peers->at(p).channels;
             CCU_IF(failed != 0) {v.direct=0;v.relay=0;}
@@ -181,12 +211,14 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
         // Join local copy while the previously issued remote writes execute.
         // Failure is agreed across all peers before ANY payload/local copy.
         mark(phase,19);
+        BuildStage("self_copy_emit");
         CCU_IF(failed == 0) {
             selfSrc.addr=selfSource;selfSrc.token=token;
             selfDst.addr=selfReceive;selfDst.token=token;
             EMIT(selfCopy.Emit(selfSrc,selfDst,selfChunks,selfGo));
         }
         mark(phase,20);
+        BuildStage("payload_completion");
         for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
             auto& v=*slots[p];
             mark(phase,14,p);
@@ -201,7 +233,34 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
         mark(phase,16);errorStatus=failed;
         done=epoch;
     }
+    BuildStage("body_complete");
     return CcuResult::CCU_SUCCESS;
+}
+
+// Public registration can flatten a C++ builder exception into INTERNAL.
+// Preserve the original exception and the last construction checkpoint.
+CcuResult TransferBatch(CcuKernelArg opaque) {
+    const auto& k=*static_cast<const KernelConfig*>(opaque);
+    buildStage="entry";buildPhase=UINT32_MAX;
+    const char* profile=k.stages==1?"matrix":k.cachedCombine?"cached_combine":"full_counts";
+    buildRank=k.config.rank;buildProfile=profile;
+    try {
+        const auto rc=TransferBatchBody(opaque);
+        if(TraceBuild() || rc!=CcuResult::CCU_SUCCESS)
+            std::fprintf(stderr,"HEP_CCU_BUILD_RESULT rank=%u profile=%s phase=%u stage=%s rc=%d\n",
+                k.config.rank,profile,buildPhase,buildStage,int(rc));
+        return rc;
+    } catch(const ccu::detail::CcuException& e) {
+        std::fprintf(stderr,"HEP_CCU_BUILD_EXCEPTION rank=%u profile=%s phase=%u stage=%s rc=%d what=%s\n",
+            k.config.rank,profile,buildPhase,buildStage,int(e.code()),e.what());
+        std::fflush(stderr);
+        return e.code();
+    } catch(const std::exception& e) {
+        std::fprintf(stderr,"HEP_CCU_BUILD_EXCEPTION rank=%u profile=%s phase=%u stage=%s what=%s\n",
+            k.config.rank,profile,buildPhase,buildStage,e.what());
+        std::fflush(stderr);
+        return CcuResult::CCU_E_INTERNAL;
+    }
 }
 
 struct MailboxProbeConfig {
@@ -530,6 +589,8 @@ struct Runtime {
         const uint32_t variablesCount=hep::XnCount+c.world*hep::PeerFields;
         CHECK(HcommCcuVariableAlloc(instance,die,variablesCount,&variables));
         CHECK(HcommCcuEventAlloc(instance,die,1,&gate));
+        std::fprintf(stderr,"HEP_SHARED_ALLOC_PASS rank=%u die=%u command_variables=%u global_slots=%u peer_fields=%u\n",
+            c.rank,die,variablesCount,unsigned(hep::XnCount),unsigned(hep::PeerFields));
         for(uint32_t i=0;i<hep::XnCount;++i) CHECK(HcommCcuVariableGetAddr(variables,i,&device.xn[i]));
         CHECK(HcommCcuEventGetAddr(gate,0,&device.gate));
         xnAddresses.resize(c.world*hep::PeerFields);
@@ -543,30 +604,43 @@ struct Runtime {
             CHECK(HcommCcuVariableAlloc(instance,die,2,&traceVariables));
             for(uint32_t i=0;i<2;++i) CHECK(HcommCcuVariableGetAddr(traceVariables,i,&device.traceXn[i]));
         }
+        auto registerProfile=[&](const char* name,KernelConfig& config,CcuKernelHandle* handle) {
+            const void* args[]={&config};
+            const char* operation="RegisterStart";
+            std::fprintf(stderr,"HEP_REGISTER_BEGIN rank=%u die=%u profile=%s stages=%u command_variables=%u\n",
+                c.rank,die,name,config.stages,variablesCount);
+            std::fflush(stderr);
+            try {
+                CHECK(HcommCcuKernelRegisterStart(instance));
+                operation="KernelRegister";
+                CHECK(HcommCcuKernelRegister(instance,die,name,
+                    reinterpret_cast<const void*>(TransferBatch),args,1,handle));
+                if(TraceBuild()) std::fprintf(stderr,"HEP_REGISTER_BUILT rank=%u profile=%s\n",c.rank,name);
+                operation="RegisterEnd";
+                CHECK(HcommCcuKernelRegisterEnd(instance));
+                operation="GetTaskArgsNum";
+                uint32_t count=0;CHECK(HcommCcuGetTaskArgsNum(*handle,&count));
+                Require(count==0,"dynamic plan must come from XN");
+            } catch(const std::exception& e) {
+                std::fprintf(stderr,"HEP_REGISTER_FAIL rank=%u die=%u profile=%s operation=%s what=%s\n",
+                    c.rank,die,name,operation,e.what());
+                std::fflush(stderr);
+                throw;
+            }
+            std::fprintf(stderr,"HEP_REGISTER_PROFILE_PASS rank=%u die=%u profile=%s\n",c.rank,die,name);
+        };
         for(bool cached:{false,true}) {
             KernelConfig config{variables,gate,traceVariables,cached,token,device.arena,c,device.layout,&peers,&addresses};
-            const void* args[]={&config};
             auto* handle=cached?&cachedCombineKernel:&fullCountsKernel;
             // Separate register rounds retain the previously validated SDK limit.
-            CHECK(HcommCcuKernelRegisterStart(instance));
-            CHECK(HcommCcuKernelRegister(instance,die,cached?"HierarchicalEpCachedCombine":"HierarchicalEpFullCounts",
-                reinterpret_cast<const void*>(TransferBatch),args,1,handle));
-            CHECK(HcommCcuKernelRegisterEnd(instance));
-            uint32_t count=0;CHECK(HcommCcuGetTaskArgsNum(*handle,&count));
-            Require(count==0,"dynamic plan must come from XN");
+            registerProfile(cached?"HierarchicalEpCachedCombine":"HierarchicalEpFullCounts",config,handle);
         }
         {
             // One logical matrix stage with TWO gates (counts, payload).
             // Separate registration; same production builder and diagnostics.
             KernelConfig config{variables,gate,traceVariables,false,token,device.arena,c,device.layout,&peers,&addresses};
             config.stages=1;
-            const void* args[]={&config};
-            CHECK(HcommCcuKernelRegisterStart(instance));
-            CHECK(HcommCcuKernelRegister(instance,die,"HierarchicalEpSingleStage",
-                reinterpret_cast<const void*>(TransferBatch),args,1,&singleStageKernel));
-            CHECK(HcommCcuKernelRegisterEnd(instance));
-            uint32_t count=0;CHECK(HcommCcuGetTaskArgsNum(singleStageKernel,&count));
-            Require(count==0,"dynamic plan must come from XN");
+            registerProfile("HierarchicalEpSingleStage",config,&singleStageKernel);
         }
         for(uint32_t i=0;i<hep::XnCount;++i) {
             uint64_t address=0;CHECK(HcommCcuVariableGetAddr(variables,i,&address));

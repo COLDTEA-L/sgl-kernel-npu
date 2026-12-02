@@ -38,6 +38,7 @@ def main():
     p.add_argument('--manifest')
     p.add_argument('--enable-l1', action='store_true')
     p.add_argument('--planner-ablation', action='store_true', help='A/B/C/C/B/A: direct, plan-only, multipath; same transport and input')
+    p.add_argument('--register-only', action='store_true', help='create and register all three production profiles, then close; no payload execution or performance result')
     p.add_argument('--background-bytes', type=int, default=0)
     p.add_argument('--warmup', type=int, default=10)
     p.add_argument('--iterations', type=int, default=100)
@@ -77,6 +78,13 @@ def main():
         [r//args.group_size for r in range(world)], [r//args.ranks_per_node for r in range(world)],
         dies=dies, capacity=capacity, max_paths=args.max_paths, enable_l1=args.enable_l1,
         manifest=args.manifest, dispatch_dtype=torch.bfloat16, combine_dtype=torch.bfloat16)
+    if args.register_only:
+        dist.barrier()
+        ep.close()
+        print('HEP_REGISTER_ONLY_PASS', json.dumps(dict(rank=rank, world=world,
+            capacity=capacity, payload_executed=False)), flush=True)
+        dist.destroy_process_group()
+        return
     acl = C.CDLL('libascendcl.so', mode=C.RTLD_GLOBAL)
     ptr = C.c_void_p
     acl.aclrtCreateEventWithFlag.argtypes = [C.POINTER(ptr), C.c_uint32]

@@ -41,6 +41,29 @@ timeout --kill-after=10s 180s torchrun --standalone --nproc_per_node=2 matrix_be
 
 若超时，先用独立进程加 `HEP_DEBUG_WAIT_POLLS=100000` 重跑最短用例，保留两个 rank 的 `HEP_WAIT_TRACE`；随后可用 1000000 复核。matrix 的 AIV phase=DispatchExpand(1)，CCU 内部 phase=0，属预期。每次先等 counts gate，再等 payload gate；期望 epoch 连续 1/2、3/4……。失败后终止该测试进程，不 close/reuse 超时 handle，不继续 EP8/性能。
 
+### 2r. `rc=4 / Unsupported repType[11]` 注册回归
+
+`bcccf7d` 的 CANN 9.3 双卡日志显示：`CcuKernelTryRegister -> GetInstrCount: Unsupported repType[11]`，失败在第一个 FullCounts profile。这里的 repType 是 CCU 中间表示类型；对应 HCOMM 的 `SUB`，并非“重复次数”。新增 `chunks -= 1` 经 SDK `Variable::operator-=` 调用 `CcuVariableSubImmToVar`。旧构建动态符号表也确实引用了此函数。注册时会构建整个循环体，`capacity=7`、执行时 chunks=0 也不能避免触发。
+
+本次改为 `completedChunks=0; while(completedChunks != chunks) { ...; completedChunks+=1; }`，保留大于 2GiB 的分块、CCU 自拷贝及远端通信重叠，不改变握手或共享 XN 布局。共享 command XN 是双卡 19→24、EP8 49→54；增加 5 个，self 源/目的地址复用已有槽位。另一个内部计数变量不属于共享 command XN。没有证据支持“49 个变量触及硬件上限”。
+
+第 1 步须新增 `CCU_GRAPH_ABI_PASS no_sub_imports=1`，这是最终 host 库的符号审计，**不是硬件注册成功**。先执行以下最小注册复测：
+
+```bash
+set -o pipefail
+HEP_DEBUG_CCU_BUILD=1 timeout --kill-after=10s 180s \
+  torchrun --standalone --nproc_per_node=2 matrix_bench.py \
+  --steps fixtures/matrix_2rank.json --all-steps --dies 0,0 \
+  --dtype bf16 --width 256 --register-only \
+  2>&1 | tee logs/ccu_register_regression.log
+```
+
+要求两个 rank 各有三个 `HEP_REGISTER_PROFILE_PASS`、`HEP_REGISTER_PASS command_variables=24` 及 `HEP_REGISTER_ONLY_PASS payload_executed=false`。只注册模式会正常 close，不上传测试 payload，也不输出性能 JSON。通过后依次执行 **第 2、2a、3 步**；正确性全部通过后执行 **第 4b 步**测 planner 开销。性能测试不设置 `HEP_DEBUG_CCU_BUILD`。
+
+失败即停，保留完整日志及 HCCL 底层日志，不调整变量数或删除对角线。新增 `HEP_SHARED_ALLOC_PASS`、`HEP_REGISTER_BEGIN/FAIL` 给出 rank/die/profile；`HEP_CCU_BUILD_EXCEPTION/EMIT_FAIL` 保留构图异常/API；`HEP_CCU_BUILD_STAGE` 给出 MS、event、loop body、chunk/bulk/tail group 等构造位置。若 `HEP_CCU_BUILD_RESULT ... stage=body_complete rc=0` 后仍注册失败，说明 callback 已成功，需查 SDK 后续指令计数/翻译/分配日志，不能把最后一个构图标记当成失败指令。
+
+修复依据是上述 SDK 包装器、HCOMM 枚举及现场错误相互吻合；开发机仅能在 `cam_lyw_92` 编译和做 CPU/ABI 检查，CANN 9.3 上的注册、数值正确性仍需本节上卡验证。
+
 ### 2a. 本版必测：CCU 自拷贝分组边界与重叠
 
 第 2 步通过后，保持其他参数，把输入换成 `fixtures/matrix_self_copy.json`：
