@@ -1,5 +1,6 @@
 #include "self_copy_plan.h"
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <stdexcept>
 #include <vector>
