@@ -35,6 +35,7 @@ enum DType : uint32_t { Fp32 = 0, Bf16 = 1, Fp8E4m3 = 2 };
 struct Config {
     uint32_t rank, world, tokens, width, topk, capacity, maxPaths, resources;
     uint32_t dispatchType = Fp32, combineType = Fp32;
+    uint64_t matrixRecordBytes = 0; // test-only raw wire stride; normal MoE stays zero
 };
 struct Header { uint32_t source, token, primary, reserved; };
 struct Route { int32_t rank, expert; float weight; };
@@ -83,7 +84,7 @@ HEP_FN uint64_t Stride(Config c) {
 }
 HEP_FN uint64_t CombineStride(Config c) { return Align64(sizeof(Header)+uint64_t(c.width)*TypeBytes(c.combineType)); }
 HEP_FN uint64_t AccumStride(Config c) { return Align64(sizeof(Header)+uint64_t(c.width)*sizeof(float)); }
-HEP_FN uint64_t WireStride(Config c, uint64_t stage) { return stage < CombinePrimary ? Stride(c) : CombineStride(c); }
+HEP_FN uint64_t WireStride(Config c, uint64_t stage) { return c.matrixRecordBytes ? c.matrixRecordBytes : stage < CombinePrimary ? Stride(c) : CombineStride(c); }
 HEP_FN HEP_GM Header* Head(HEP_GM uint8_t* p) { return reinterpret_cast<HEP_GM Header*>(p); }
 HEP_FN HEP_GM Route* Routes(HEP_GM uint8_t* p) { return reinterpret_cast<HEP_GM Route*>(p + sizeof(Header)); }
 HEP_FN HEP_GM uint8_t* DispatchData(HEP_GM uint8_t* p, Config c) { return p+sizeof(Header)+uint64_t(c.topk)*sizeof(Route); }

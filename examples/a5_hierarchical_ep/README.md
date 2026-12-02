@@ -6,6 +6,8 @@
 
 **证据边界：上一版 `98ceeef` 的 EP8 FP32 100 轮通过来自现场报告；不自动覆盖这次融合重写。新版在无卡 cam_lyw_92 中做编译与 CPU 回归，上机注册、跨 stream 握手、FP8/BF16 多卡数值及性能都需要重新验证。真实 EP32 尚未验证。** 完整上机命令见 [FUSED_VALIDATION.md](FUSED_VALIDATION.md)，本地验证记录见 [VALIDATION.md](VALIDATION.md)。
 
+矩阵直接驱动的通信测试见 [MATRIX_VALIDATION.md](MATRIX_VALIDATION.md)：保留完整 rank→rank 数量，绕过 token/专家打包，复用生产的计数交换与 CCU builder。它不代表完整 MoE 回放。
+
 ## 执行流程
 
 ```text

@@ -1,78 +1,101 @@
-"""Traffic-matrix replay for the fused EP microbenchmark.
-
-The operator's planner only consumes an 8x8 rank-to-rank record matrix
-(and the per-rank token counts that imply it); it never needs the per-token
-expert routing. So a captured traffic matrix is sufficient to replay real
-load, without a full route dump and without uneven-token support.
-
-Matrix file format (as produced by the on-site envelope runs):
-    [ [c00, c01, ... c07,  c10, ... c77],   # step 0, row-major src*dst
-      [ ... ],                              # step 1
-      ... ]                                 # 87 steps for mooncake_k256
-
-  matrix[src*8 + dst] = records src sends to dst for that step.
-
-We turn one step into a synthetic-but-faithful routing table: each rank emits
-exactly row_sum(src) tokens whose k slots are distributed to dst ranks in
-proportion to matrix[src][dst]. That reproduces the measured per-edge record
-counts (and therefore the planner's loads and the split decisions) while the
-token payload stays synthetic -- this is a traffic-matrix replay, not a model.
-"""
+"""Exact row-major record matrices and opaque payload oracle; no token routes."""
 from __future__ import annotations
-
 import json
+import math
+import struct
 from pathlib import Path
 
-import torch
 
-
-def load_matrix_steps(path: Path) -> list[list[int]]:
-    """Read a steps file; every entry must be a full 8x8 row-major matrix."""
+def load_matrix_steps(path):
     data = json.loads(Path(path).read_text())
     if not isinstance(data, list) or not data:
-        raise ValueError(f"{path}: expected a non-empty list of matrices")
-    steps = []
+        raise ValueError('expected a non-empty list of flattened square matrices')
+    size = None
     for i, matrix in enumerate(data):
-        if not isinstance(matrix, list) or len(matrix) != 64:
-            raise ValueError(f"{path}: step {i} has {len(matrix)} entries, expected 64 (8x8)")
-        if any(not isinstance(v, int) or v < 0 for v in matrix):
-            raise ValueError(f"{path}: step {i} has a non-integer or negative count")
-        steps.append(list(matrix))
-    return steps
+        if not isinstance(matrix, list) or not matrix:
+            raise ValueError(f'step {i}: expected a non-empty flattened matrix')
+        world = int(math.sqrt(len(matrix)))
+        if world < 2 or world*world != len(matrix):
+            raise ValueError(f'step {i}: not a square world>=2 matrix')
+        if size is not None and size != len(matrix):
+            raise ValueError('world size changes across steps')
+        size = len(matrix)
+        if any(type(v) is not int or not 0 <= v <= 0xffffffff for v in matrix):
+            raise ValueError(f'step {i}: counts must be uint32 integers, not booleans')
+    return data
 
 
-def step_stats(matrix: list[int], world: int = 8) -> dict:
-    """Summarise one matrix: diagonal, per-rank rows/cols, empty ranks."""
-    rows = [sum(matrix[s * world:(s + 1) * world]) for s in range(world)]
-    cols = [sum(matrix[s * world + d] for s in range(world)) for d in range(world)]
-    offdiag = [matrix[s * world + d] for s in range(world) for d in range(world) if s != d]
-    top = max(offdiag) if offdiag else 0
-    return dict(rows=rows, cols=cols, total=sum(matrix), offdiag_total=sum(offdiag),
-                diagonal=sum(matrix[s * world + s] for s in range(world)),
-                max_edge=top, empty_rows=sum(1 for r in rows if r == 0))
+def step_stats(matrix, world=8):
+    if len(matrix) != world*world:
+        raise ValueError(f'matrix has {len(matrix)} entries; communicator world={world}')
+    rows = [sum(matrix[s*world:(s+1)*world]) for s in range(world)]
+    cols = [sum(matrix[s*world+d] for s in range(world)) for d in range(world)]
+    diagonal = sum(matrix[s*world+s] for s in range(world))
+    return dict(rows=rows, cols=cols, total=sum(rows), offdiag_total=sum(rows)-diagonal,
+                diagonal=diagonal, max_edge=max((matrix[s*world+d] for s in range(world)
+                for d in range(world) if s != d), default=0), empty_rows=rows.count(0))
 
 
-def describe_steps(steps: list[list[int]], world: int = 8) -> dict:
-    per_step = [step_stats(m, world) for m in steps]
-    return dict(steps=len(steps),
-                total_records=sum(s["total"] for s in per_step),
-                max_edge=max((s["max_edge"] for s in per_step), default=0),
-                max_rows=max((max(s["rows"]) for s in per_step), default=0),
-                steps_with_empty_rank=sum(1 for s in per_step if s["empty_rows"] > 0),
-                steps_with_all_diagonal=sum(1 for s in per_step if s["offdiag_total"] == 0))
+def record_layout(dtype, width, override=None):
+    if width <= 0 or dtype not in ('bf16', 'mxfp8'):
+        raise ValueError('positive width and bf16/mxfp8 required')
+    data = width*(2 if dtype == 'bf16' else 1)
+    scales = 0 if dtype == 'bf16' else (width+63)//64*2
+    stride = override if override is not None else (data+scales+63)//64*64
+    if stride < 64 or stride % 64:
+        raise ValueError('record bytes must be a positive multiple of 64')
+    return dict(record_bytes=stride, logical_data_bytes=data, logical_scale_bytes=scales,
+                width_override=override is not None, extra_header_bytes=0,
+                test_tags='16 bytes overwrite payload; no quantization or arithmetic')
 
 
-def main() -> None:
-    import sys
-    path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(
-        "/home/l00934901/profiling/ep8-moe-gain-envelope/s5/steps_mooncake_k256.json")
-    steps = load_matrix_steps(path)
-    info = describe_steps(steps)
-    print("HEP_MATRIX_PARSE " + json.dumps(info, sort_keys=True))
-    first = step_stats(steps[0])
-    print("HEP_MATRIX_STEP0 " + json.dumps(first, sort_keys=True))
-    print("MATRIX_PASS" if info["steps"] == len(steps) else "MATRIX_FAIL")
+def build_payload(row_counts, record_bytes, tag, rank):
+    # Nonzero, nonconstant tails reveal partial copies and alignment mistakes.
+    record = bytes((j % 251 for j in range(record_bytes)))
+    buf = bytearray(record*sum(row_counts))
+    seq = 0
+    for dst, count in enumerate(row_counts):
+        for _ in range(count):
+            struct.pack_into('<4I', buf, seq*record_bytes, tag, rank, dst, seq)
+            seq += 1
+    return buf
 
 
-if __name__ == "__main__":
-    main()
+def expected_receive(matrix, world, rank, record_bytes, tag):
+    # Receiver layout is source-rank order; sequence is source's packed offset.
+    record = bytes((j % 251 for j in range(record_bytes)))
+    total = sum(matrix[s*world+rank] for s in range(world))
+    buf = bytearray(record*total)
+    out = 0
+    for src in range(world):
+        start = sum(matrix[src*world:src*world+rank])
+        for j in range(matrix[src*world+rank]):
+            struct.pack_into('<4I', buf, out*record_bytes, tag, src, rank, start+j)
+            out += 1
+    return buf
+
+
+def summarize_runs(ranks):
+    import statistics
+    if not ranks or any(len(r) != len(ranks[0]) for r in ranks):
+        raise ValueError('inconsistent rank run counts')
+    runs = []
+    for n, ref in enumerate(ranks[0]):
+        samples = [r[n]['samples'] for r in ranks]
+        if any(len(s) != len(samples[0]) for s in samples):
+            raise ValueError('inconsistent sample counts')
+        for r in ranks:
+            if (r[n]['step'], r[n]['policy'], r[n]['round']) != (ref['step'], ref['policy'], ref['round']):
+                raise ValueError('rank run order differs')
+        slowest = [[max(s[i][j] for s in samples) for j in range(2)] for i in range(len(samples[0]))]
+        runs.append(dict(step=ref['step'], policy=ref['policy'], round=ref['round'],
+            event_p50_us=statistics.median(s[0] for s in slowest),
+            host_p50_us=statistics.median(s[1] for s in slowest), slowest_samples=slowest,
+            alternate_bytes=sum(r[n]['alternate_bytes'] for r in ranks)))
+    comparisons = []
+    for step in dict.fromkeys(r['step'] for r in runs):
+        d = statistics.mean(r['event_p50_us'] for r in runs if r['step']==step and r['policy']=='direct')
+        m = statistics.mean(r['event_p50_us'] for r in runs if r['step']==step and r['policy']=='multipath')
+        comparisons.append(dict(step=step, direct_p50_us=d, multipath_p50_us=m,
+                                reduction_pct=100*(1-m/d) if d else None))
+    return runs, comparisons

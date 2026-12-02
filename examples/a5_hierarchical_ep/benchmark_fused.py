@@ -20,7 +20,6 @@ import torch_npu
 from hierarchical_ep import HierarchicalEP
 from planner_checks import check_node_plans
 from test_distributed import fixture
-from traffic_matrix import load_matrix_steps, routes_from_matrix, step_stats, tokens_for_step
 from topology_config import add_die_arguments, resolve_dies
 
 
@@ -40,9 +39,6 @@ def main():
     p.add_argument("--ranks-per-node", type=int, default=8)
     p.add_argument("--dispatch-dtype", choices=("mxfp8", "bf16"), default="mxfp8")
     p.add_argument("--pattern", choices=("spread", "hot", "local"), default="spread")
-    p.add_argument("--matrix-steps", help="steps JSON: list of 8x8 row-major record matrices; "
-                   "replays captured traffic instead of --pattern")
-    p.add_argument("--matrix-step", type=int, default=0, help="which step to replay")
     p.add_argument("--iterations", type=int, default=100)
     p.add_argument("--warmup", type=int, default=10)
     p.add_argument("--enable-l1", action="store_true")
@@ -82,30 +78,7 @@ def main():
     events = [ptr(), ptr(), ptr()]
     for event in events:
         check(acl.aclrtCreateEventWithFlag(C.byref(event), 8))  # ACL_EVENT_TIME_LINE
-    matrix_info = None   # populated only when --matrix-steps replays a capture
-    if args.matrix_steps:
-        # Replay a captured 8x8 traffic matrix. The routing table is rebuilt so
-        # the per-edge record counts match the measurement; payload stays
-        # synthetic, so this measures the operator under real traffic shape.
-        steps = load_matrix_steps(Path(args.matrix_steps))
-        if not 0 <= args.matrix_step < len(steps):
-            p.error(f"--matrix-step {args.matrix_step} outside 0..{len(steps)-1}")
-        matrix = steps[args.matrix_step]
-        stats = step_stats(matrix, world)
-        # Layout limit is shared by every rank so the index stride agrees;
-        # ranks with a smaller row simply emit fewer records.
-        max_rows = max(stats["rows"])
-        args.tokens = max(1, (max_rows + args.topk - 1) // args.topk)
-        x, _, experts, weights = fixture(rank, world, args.tokens, args.width, args.topk, 0, "spread")
-        routes = routes_from_matrix(matrix, rank, args.tokens, args.topk, world, seed=args.matrix_step)
-        matrix_info = dict(steps=len(steps), step=args.matrix_step, rows=stats["rows"],
-                           cols=stats["cols"], total=stats["total"],
-                           offdiag_total=stats["offdiag_total"], max_edge=stats["max_edge"],
-                           layout_tokens=args.tokens, row_budget=stats["rows"][rank])
-        if rank == 0:
-            print("HEP_MATRIX_REPLAY " + json.dumps(matrix_info, sort_keys=True), flush=True)
-    else:
-        x, routes, experts, weights = fixture(rank, world, args.tokens, args.width, args.topk, 0, args.pattern)
+    x, routes, experts, weights = fixture(rank, world, args.tokens, args.width, args.topk, 0, args.pattern)
     x = x.to(torch.bfloat16).npu()
     scale = None
     dtype = torch.bfloat16
@@ -191,7 +164,6 @@ def main():
                 latency_reduction_pct=100*(1-multi/direct) if direct else None)
         failed = int(args.require_multipath and any(min(r["dispatch_alternate_flows"], r["combine_alternate_flows"]) == 0 for r in runs if r["policy"] == "multipath"))
         result = dict(config=vars(args), comparison=comparison, runs=runs,
-                      traffic_matrix=matrix_info,
                       status="NO_ALTERNATE_PAYLOAD" if failed else "MEASURED")
         target = Path(args.output); target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(result, indent=2)+"\n")

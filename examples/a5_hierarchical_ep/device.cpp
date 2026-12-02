@@ -226,60 +226,22 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
     Barrier(d);
 }
 
-// Traffic-matrix communication test: one planning round + one payload publish.
-// Counts are already in the arena (written by the host); this kernel runs the
-// SAME count exchange / Plan / XN publish as Exchange(), but only once, so it
-// matches the single-stage CCU programme. Production Dispatch/Combine keep
-// their two-phase Exchange untouched.
-[[bisheng::core_ratio(0,1)]] __global__ __aicore__ void MatrixPlanKernel(hep::Device d,uint64_t recordBytes) {
+// One logical communication stage: FullCounts gate, then payload gate.
+// Reuse production publication, diagnostics and error rendezvous verbatim.
+[[bisheng::core_ratio(0,1)]] __global__ __aicore__ void MatrixPlanKernel(hep::Device d,uint64_t epoch) {
     if(get_block_idx()) return;
     Flush(d.arena);
     auto m=GetMemory(d);
-    if(m.state->error==hep::DeviceTimeout) return;
-    uint64_t epoch=0;
-    const auto c=d.config;
-    // Publish this rank's row counts as the matrix row the peers will gather.
-    hep::CopyBytes(m.matrix+uint64_t(c.rank)*hep::CountPitch(c),m.counts,hep::CountPitch(c)*8ULL);
-    // Count rows are already resident in the arena and the payload accounting
-    // is the matrix itself, so there is NO metadata round here: the single-stage
-    // CCU programme waits on exactly one gate. The peers' rows are exchanged by
-    // the CCU's own matrix copy in the production path; for this test each rank
-    // publishes its row and the planner reads the gathered matrix directly.
-    ++Metrics(d)->metadataRounds;++Metrics(d)->countRounds;
-    Metrics(d)->metadataSentBytes+=(c.world-1)*hep::CountPitch(c)*8ULL;
-    hep::CopyBytes(CountCache(d,uint32_t(m.state->phase)),m.matrix,
-        uint64_t(c.world)*hep::CountPitch(c)*8);
-    // Plan against the captured matrix. The byte width is the record stride, so
-    // an MXFP8 run and a BF16 run plan over different byte loads.
-    const bool planning=hep::NeedsMultipath(m.state->phase);
-    const auto beforeBytes=m.state->relayBytes,beforeFlows=m.state->relayFlows;
-    hep::Plan(c,m,planning&&!d.directOnly,nullptr);
-    if(planning) { Metrics(d)->planCalls=d.directOnly?0:1;Metrics(d)->planPhase=m.state->phase; }
-    Metrics(d)->relayBytes[m.state->phase]=m.state->relayBytes-beforeBytes;
-    Metrics(d)->relayFlows[m.state->phase]=m.state->relayFlows-beforeFlows;
-    // Publish per-peer source/receive/byte/path command variables.
-    auto* addresses=reinterpret_cast<__gm__ uint64_t*>(d.arena+d.layout.xnMap);
-    for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
-        auto choice=hep::Read(m.choices+uint64_t(c.rank)*c.world+p);
-        if(m.state->error) choice=hep::Choice{};
-        const auto base=p*hep::PeerFields;
-        WriteSlot(addresses[base+hep::SourceAddress],d.arena+d.layout.send+m.offsets[p]*hep::WireStride(c,m.state->phase));
-        WriteSlot(addresses[base+hep::ReceiveAddress],d.arena+d.layout.recv+m.offsets[c.world+p]*hep::WireStride(c,m.state->phase));
-        WriteSlot(addresses[base+hep::DirectBytes],choice.directBytes);
-        WriteSlot(addresses[base+hep::RelayBytes],choice.relayBytes);
-        WriteSlot(addresses[base+hep::PathIndex],choice.path);
-    }
-    (void)recordBytes;
-    WriteSlot(d.xn[hep::ErrorStatus],m.state->error);
-    WriteSlot(d.xn[hep::CommandMode],hep::PayloadOnly);
-    Signal(d,++epoch);
-    if(!Await(d,epoch)) return;
-    const auto error=*reinterpret_cast<volatile __gm__ uint64_t*>(d.xn[hep::ErrorStatus]);
-    m.state->error=hep::Max(m.state->error,error);
-    ++Metrics(d)->payloadRounds;
+    hep::Store(m.state,hep::State{});
+    hep::Store(Metrics(d),hep::Metrics{});
+    Metrics(d)->aivBlocks=1;
+    m.state->phase=hep::DispatchExpand; // activate planning, no token pack/expand
+    for(uint32_t p=0;p<d.config.world;++p) m.state->packed+=m.counts[p];
+    Exchange(d,epoch,0);
+    Flush(d.arena);
 }
-extern "C" void hep_matrix_launch(void* stream,hep::Device d,uint64_t recordBytes) {
-    MatrixPlanKernel<<<1,nullptr,stream>>>(d,recordBytes);
+extern "C" void hep_matrix_launch(void* stream,hep::Device d,uint64_t epoch) {
+    MatrixPlanKernel<<<1,nullptr,stream>>>(d,epoch);
 }
 extern "C" void hep_dispatch_fused_launch(void* stream,hep::Device d,hep::DispatchArgs a,uint64_t epoch) {
     DispatchKernel<<<d.dispatchCores,nullptr,stream>>>(d,a,epoch);

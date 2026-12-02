@@ -34,14 +34,17 @@ int hep_combine(void* handle, void* stream, const void* expert_output,
 int hep_synchronize(void* handle, uint64_t* status_eight_words);
 // Diagnostic only, after completion: world rows of peer/direct/alternate/path/kind/helper.
 int hep_debug_plan(void* handle, uint64_t* six_words_per_peer);
+// Matrix test: dedicated handle, exact raw record width (64-byte aligned).
+// prepare: HOST uint32 rowCounts[world], DEVICE payload, optional HOST TX/RX
+// background bytes. Run outside timing; supports zero rows and re-preparation.
+int hep_matrix_prepare(void* handle, void* stream, const uint32_t* rowCounts,
+    uint64_t recordBytes, const void* devicePayload, uint64_t payloadBytes,
+    const uint64_t* background);
+// Async run: 1 AIV + 1 CCU, one FullCounts exchange + one payload, sequence +2.
+int hep_matrix_run(void* handle, void* stream, uint32_t directOnly);
+// After synchronize, copy exactly received_records * recordBytes to HOST output.
+int hep_matrix_read(void* handle, void* hostOutput, uint64_t outputBytes);
 // Set before first Dispatch. Same execution engine, force all payloads direct.
-// Traffic-matrix communication test only. rowCounts[d]/colCounts[d] are the
-// exact per-edge record counts for this rank; nothing is packed or reduced.
-// The runtime runs count exchange -> Plan -> XN/CKE publish -> one CCU
-// rendezvous using the single-stage programme registered for this purpose.
-int hep_matrix_transfer(void* handle, void* stream, const uint32_t* rowCounts,
-    const uint32_t* colCounts, uint64_t recordBytes, const void* payload,
-    uint64_t payloadBytes, uint32_t directOnly);
 int hep_set_direct_only(void* handle, uint32_t value);
 // Diagnostic after completion: plan_calls, metadata_rounds, payload_rounds,
 // plan_phase, relay_bytes[4], relay_flows[4]. Phases are 0..3 in execution order.
