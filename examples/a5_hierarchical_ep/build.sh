@@ -57,7 +57,10 @@ symbols = subprocess.check_output(['nm', '-D', '--undefined-only', sys.argv[1]],
 unsupported_sub = re.findall(r'\bCcu\w*Sub\w*', symbols)
 if unsupported_sub:
     raise RuntimeError(f'CCU SUB imports rejected by CANN 9.3 GetInstrCount: {unsupported_sub}')
-print('CCU_GRAPH_ABI_PASS no_sub_imports=1 (no CCU registration or NPU execution)')
+unsupported_control = re.findall(r'\bCcu(?:While\w*|DoWhile\w*|IfBeginVar)\b', symbols)
+if unsupported_control:
+    raise RuntimeError(f'CCU chunk graph must use unrolled immediate conditions: {unsupported_control}')
+print('CCU_GRAPH_ABI_PASS no_sub_imports=1 no_while_imports=1 no_var_compare_imports=1 (no CCU registration or NPU execution)')
 library = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
 for name in ('hep_create', 'hep_dispatch', 'hep_create_v2', 'hep_dispatch_v2',
              'hep_matrix_prepare', 'hep_matrix_run', 'hep_matrix_run_mode', 'hep_matrix_read',

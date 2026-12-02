@@ -130,6 +130,10 @@ CcuResult TransferBatchBody(CcuKernelArg opaque) {
     std::array<ccu::Variable,4> selfGo={ccu::Variable(k.variables,hep::SelfGo0),
         ccu::Variable(k.variables,hep::SelfGo1),ccu::Variable(k.variables,hep::SelfGo2),ccu::Variable(k.variables,hep::SelfGo3)};
     ccu::LocalAddr selfSrc,selfDst;
+    // send/recv are consecutive rounded arena allocations. Raw matrix strides
+    // are checked against allocatedStride; valid own-row bytes never exceed
+    // this bound, even when a later matrix_prepare changes recordBytes.
+    const uint64_t maxSelfChunks=(k.layout.recv-k.layout.send)/hep::SelfChunkBytes;
     for(uint32_t phase=0;phase<k.stages;++phase) {
         buildPhase=phase;
         BuildStage("metadata_and_gates");
@@ -215,7 +219,7 @@ CcuResult TransferBatchBody(CcuKernelArg opaque) {
         CCU_IF(failed == 0) {
             selfSrc.addr=selfSource;selfSrc.token=token;
             selfDst.addr=selfReceive;selfDst.token=token;
-            EMIT(selfCopy.Emit(selfSrc,selfDst,selfChunks,selfGo));
+            EMIT(selfCopy.Emit(selfSrc,selfDst,selfChunks,selfGo,maxSelfChunks));
         }
         mark(phase,20);
         BuildStage("payload_completion");
@@ -607,8 +611,9 @@ struct Runtime {
         auto registerProfile=[&](const char* name,KernelConfig& config,CcuKernelHandle* handle) {
             const void* args[]={&config};
             const char* operation="RegisterStart";
-            std::fprintf(stderr,"HEP_REGISTER_BEGIN rank=%u die=%u profile=%s stages=%u command_variables=%u\n",
-                c.rank,die,name,config.stages,variablesCount);
+            std::fprintf(stderr,"HEP_REGISTER_BEGIN rank=%u die=%u profile=%s stages=%u command_variables=%u self_chunk_bound=%lu self_chunk_control=unrolled_immediate\n",
+                c.rank,die,name,config.stages,variablesCount,
+                (config.layout.recv-config.layout.send)/hep::SelfChunkBytes);
             std::fflush(stderr);
             try {
                 CHECK(HcommCcuKernelRegisterStart(instance));

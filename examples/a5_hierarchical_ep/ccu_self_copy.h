@@ -12,7 +12,7 @@ class CcuSelfCopy {
     ccu::Array<ccu::Event> events{Allocation("self_events_alloc",8)};
     std::array<ccu::LocalAddr,2> bodySrc,bodyDst;
     std::array<ccu::Variable,2> bodyBytes;
-    ccu::Variable cfg0,cfg1,parallel,offset,slice,chunkBytes,completedChunks;
+    ccu::Variable cfg0,cfg1,parallel,offset,slice,chunkBytes,chunkActive;
     ccu::Func MakeBody(size_t i) {
         BuildStage("self_loop_func");
         return ccu::Func([this,i]() {
@@ -34,20 +34,25 @@ class CcuSelfCopy {
     }
 public:
     CcuResult Emit(ccu::LocalAddr src,ccu::LocalAddr dst,ccu::Variable chunks,
-                   std::array<ccu::Variable,4> go) {
+                   std::array<ccu::Variable,4> go,uint64_t maxChunks) {
         slice=hep::SelfSlice;offset=hep::SelfOffsetParam;chunkBytes=hep::SelfChunkBytes;
-        // CANN 9.3 can construct SUB but reject it during GetInstrCount
-        // (Unsupported repType[11]), even when chunks is zero at execution.
-        // Count upwards with ADD; do not decrement the shared XN command.
-        completedChunks=0;
-        BuildStage("self_chunk_while");
-        CCU_WHILE(completedChunks != chunks) {
-            Set(0,src,dst,slice);
-            cfg0=hep::SelfLoopParam(hep::SelfBatch,hep::SelfMaxIterations);
-            parallel=hep::SelfParallelParam(hep::SelfLanes-1,0,1);
-            BuildStage("self_chunk_group");
-            {ccu::LoopGroup group(parallel,offset,1,{first});}
-            src.addr+=chunkBytes;dst.addr+=chunkBytes;completedChunks+=1;
+        // A5's V1 translator rejects SUB and var-to-var conditional jumps.
+        // Unroll on HOST using the allocated send-buffer bound. The only
+        // runtime tests are EQ/NE with an immediate (no GT/GE, no back edge).
+        // Once i reaches chunks, latch off every remaining unrolled block.
+        // For ordinary (<~2GiB) arenas this emits no chunk branch at all.
+        if(maxChunks) chunkActive=1;
+        for(uint64_t i=0;i<maxChunks;++i) {
+            BuildStage("self_chunk_immediate_guard");
+            CCU_IF(chunks == i) {chunkActive=0;}
+            CCU_IF(chunkActive != 0) {
+                Set(0,src,dst,slice);
+                cfg0=hep::SelfLoopParam(hep::SelfBatch,hep::SelfMaxIterations);
+                parallel=hep::SelfParallelParam(hep::SelfLanes-1,0,1);
+                BuildStage("self_chunk_group");
+                {ccu::LoopGroup group(parallel,offset,1,{first});}
+                src.addr+=chunkBytes;dst.addr+=chunkBytes;
+            }
         }
         BuildStage("self_bulk_if");
         CCU_IF(go[0] != 0) {

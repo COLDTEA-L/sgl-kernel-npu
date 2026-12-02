@@ -41,13 +41,17 @@ timeout --kill-after=10s 180s torchrun --standalone --nproc_per_node=2 matrix_be
 
 若超时，先用独立进程加 `HEP_DEBUG_WAIT_POLLS=100000` 重跑最短用例，保留两个 rank 的 `HEP_WAIT_TRACE`；随后可用 1000000 复核。matrix 的 AIV phase=DispatchExpand(1)，CCU 内部 phase=0，属预期。每次先等 counts gate，再等 payload gate；期望 epoch 连续 1/2、3/4……。失败后终止该测试进程，不 close/reuse 超时 handle，不继续 EP8/性能。
 
-### 2r. `rc=4 / Unsupported repType[11]` 注册回归
+### 2r. `rc=4` 注册回归：SUB 与双变量条件跳转
 
 `bcccf7d` 的 CANN 9.3 双卡日志显示：`CcuKernelTryRegister -> GetInstrCount: Unsupported repType[11]`，失败在第一个 FullCounts profile。这里的 repType 是 CCU 中间表示类型；对应 HCOMM 的 `SUB`，并非“重复次数”。新增 `chunks -= 1` 经 SDK `Variable::operator-=` 调用 `CcuVariableSubImmToVar`。旧构建动态符号表也确实引用了此函数。注册时会构建整个循环体，`capacity=7`、执行时 chunks=0 也不能避免触发。
 
-本次改为 `completedChunks=0; while(completedChunks != chunks) { ...; completedChunks+=1; }`，保留大于 2GiB 的分块、CCU 自拷贝及远端通信重叠，不改变握手或共享 XN 布局。共享 command XN 是双卡 19→24、EP8 49→54；增加 5 个，self 源/目的地址复用已有槽位。另一个内部计数变量不属于共享 command XN。没有证据支持“49 个变量触及硬件上限”。
+`c43fa3f` 去掉 SUB 后，构图成功，但 `RegisterEnd` 报 `Cannot translate Jump To Label ... __ccu_wh_0_end ... supportCcuV1 is false`。HCOMM 的 `CcuRepJumpBase::ValidateInsGeneratorForJump` 明确区分比较形式：变量对变量的 EQ/NE 构造器把 `supportCcuV1` 设为 false，变量对立即数的 EQ/NE 则为 true。故此次对应 `completedChunks != chunks` 的双变量比较；`supportCcuV1=false` 是这条中间表示的属性，不是设备模式开关。日志不能证明 A5 不支持所有循环。源码依据：HCOMM `603f6e1` 的 `ccu_rep_jump.cc` 和 `CcuKernel::WhileBeginVar`；现场 SDK 仍须上卡确认。
 
-第 1 步须新增 `CCU_GRAPH_ABI_PASS no_sub_imports=1`，这是最终 host 库的符号审计，**不是硬件注册成功**。先执行以下最小注册复测：
+当前修复在 **Host 注册时**用 `floor(allocated_send_bytes / SelfChunkBytes)` 展开块数上界（发送区长度含分配对齐）。运行时只用 `chunks == i` 和 `active != 0` 两种立即数条件：到达实际块数后关闭后续块；不使用 SUB、双变量比较、GT/GE 或 runtime while。小于约 2GiB 的发送区上界为 0，完全不生成大块分支。实际 chunks 仍来自 AIV，Host 不参与每轮 planning。原有 bulk/tail `LoopGroup`、大数据分块、CCU 自拷贝及远端通信重叠保留。matrix 的后续 recordBytes 已校验不超过分配 stride，故预注册上界也覆盖可变记录宽度。
+
+共享 command XN 仍为双卡 24、EP8 54；之前增加了 5 个，self 源/目的地址复用已有槽位。内部 active 变量不属于共享 command XN。没有证据支持“49 个变量触及硬件上限”。
+
+第 1 步须有 `CCU_GRAPH_ABI_PASS no_sub_imports=1 no_while_imports=1 no_var_compare_imports=1`，这是最终 host 库的符号审计，**不是硬件注册成功**。先执行以下最小注册复测：
 
 ```bash
 set -o pipefail
@@ -58,11 +62,24 @@ HEP_DEBUG_CCU_BUILD=1 timeout --kill-after=10s 180s \
   2>&1 | tee logs/ccu_register_regression.log
 ```
 
-要求两个 rank 各有三个 `HEP_REGISTER_PROFILE_PASS`、`HEP_REGISTER_PASS command_variables=24` 及 `HEP_REGISTER_ONLY_PASS payload_executed=false`。只注册模式会正常 close，不上传测试 payload，也不输出性能 JSON。通过后依次执行 **第 2、2a、3 步**；正确性全部通过后执行 **第 4b 步**测 planner 开销。性能测试不设置 `HEP_DEBUG_CCU_BUILD`。
+要求 `HEP_REGISTER_BEGIN` 有 `self_chunk_bound=0 self_chunk_control=unrolled_immediate`（本双卡小 fixture），两个 rank 各有三个 `HEP_REGISTER_PROFILE_PASS`、`HEP_REGISTER_PASS command_variables=24` 及 `HEP_REGISTER_ONLY_PASS payload_executed=false`。只注册模式会正常 close，不上传测试 payload，也不输出性能 JSON。通过后依次执行 **第 2、2a、3 步**；正确性全部通过后执行 **第 4b 步**测 planner 开销。性能测试不设置 `HEP_DEBUG_CCU_BUILD`。
 
 失败即停，保留完整日志及 HCCL 底层日志，不调整变量数或删除对角线。新增 `HEP_SHARED_ALLOC_PASS`、`HEP_REGISTER_BEGIN/FAIL` 给出 rank/die/profile；`HEP_CCU_BUILD_EXCEPTION/EMIT_FAIL` 保留构图异常/API；`HEP_CCU_BUILD_STAGE` 给出 MS、event、loop body、chunk/bulk/tail group 等构造位置。若 `HEP_CCU_BUILD_RESULT ... stage=body_complete rc=0` 后仍注册失败，说明 callback 已成功，需查 SDK 后续指令计数/翻译/分配日志，不能把最后一个构图标记当成失败指令。
 
 修复依据是上述 SDK 包装器、HCOMM 枚举及现场错误相互吻合；开发机仅能在 `cam_lyw_92` 编译和做 CPU/ABI 检查，CANN 9.3 上的注册、数值正确性仍需本节上卡验证。
+
+与旧 EP8 的核对基准是 `430ff0b` 的 `examples/a5_ccu_urma_route_probe/op_kernel_ccu/grouped_local_copy_kernel.cc`、`common/group_copy_plan.h` 和 `eid_alltoallv_kernel.cc`：
+
+| 项目 | 旧 EP8 | 当前实现 |
+| --- | --- | --- |
+| 自拷贝资源/几何 | 64 个 MS、8 个 event，8×32KiB | 相同 |
+| 单个 loop body | HBM→MS、wait、MS→HBM、wait | 相同 |
+| bulk/tail | 两个固定 loop 模板；立即数条件控制 LoopGroup | 相同参数及分支形式 |
+| 与远端重叠 | 发全部 WriteNb → GroupedLocalCopy → 等远端 | 同一顺序，使用 public `ccu::Write`/EventWait |
+| 大小限制 | Host 拒绝单次 selfBytes > 2GiB | 超大 selfBytes 按容量上界在注册时展开，无运行时 while |
+| 参数来源 | Host FillInlineArgs | AIV 写 XN，保持 device planning |
+
+在服务器 Docker 中直接取旧提交的 `group_copy_plan.h` 与当前 `SelfCopyPlan` 做 28,242 个输入对照通过：小于 SelfChunkBytes 时四个 go 字段完全一致；跨 chunk、2GiB 边界及多 chunk 时，逐块按旧版解码的字节覆盖完全一致。此为 CPU 参数证据。新算子还有跨阶段资源复用和全 rank 错误保护，不能据此宣称完整 CCU 图已经等价上卡通过。
 
 ### 2a. 本版必测：CCU 自拷贝分组边界与重叠
 

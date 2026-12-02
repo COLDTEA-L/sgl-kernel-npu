@@ -31,19 +31,27 @@ int main() {
         for(uint64_t x=0;x<2*hep::SelfBatch;x+=64) Case(x);
         for(uint64_t edge:{hep::SelfSlice,hep::SelfBatch,hep::SelfChunkBytes,2*hep::SelfChunkBytes})
             for(uint64_t delta:{0ULL,64ULL,5312ULL,10240ULL}) {Case(edge+delta);if(edge>=delta) Case(edge-delta);}
-        // Registration emits every branch, including >2GiB chunks for tiny
-        // inputs. Model the ADD-only traversal and verify the command survives
-        // unchanged for the next use; the ABI check separately rejects SUB.
-        for(uint64_t bytes:std::array<uint64_t,5>{0,hep::SelfChunkBytes-64,hep::SelfChunkBytes,
-                hep::SelfChunkBytes+64,3*hep::SelfChunkBytes+hep::SelfBatch+64}) {
-            const auto command=hep::SelfCopyPlan(bytes);
-            uint64_t completed=0,source=4096,destination=8192;
-            while(completed!=command.chunks) {
-                source+=hep::SelfChunkBytes;destination+=hep::SelfChunkBytes;completed+=1;
+        // Exercise arena-bound traversal with zero/partial/full occupancy and
+        // tails. A register-time bound is fixed while each call's own row can
+        // change. Compare the copied span against bytes, not the branch count.
+        for(uint64_t bound:std::array<uint64_t,5>{0,1,2,8,64}) {
+          const uint64_t allocation=bound*hep::SelfChunkBytes+hep::SelfChunkBytes-64;
+          for(uint64_t n=0;n<=bound;++n) {
+            for(uint64_t tail:std::array<uint64_t,4>{0,64,hep::SelfBatch,hep::SelfChunkBytes-64}) {
+              const uint64_t bytes=n*hep::SelfChunkBytes+tail;
+              Check(bytes<=allocation);
+              const auto command=hep::SelfCopyPlan(bytes);
+              uint64_t source=4096,destination=8192;
+              bool active=true;
+              for(uint64_t i=0;i<allocation/hep::SelfChunkBytes;++i) {
+                if(command.chunks==i) active=false;
+                if(active) {source+=hep::SelfChunkBytes;destination+=hep::SelfChunkBytes;}
+              }
+              Check(source-4096==bytes-bytes%hep::SelfChunkBytes);
+              Check(destination-8192==source-4096);
+              Check(command.chunks==bytes/hep::SelfChunkBytes);
             }
-            Check(source-4096==bytes-bytes%hep::SelfChunkBytes);
-            Check(destination-8192==source-4096);
-            Check(command.chunks==bytes/hep::SelfChunkBytes);
+          }
         }
         Case((~uint64_t{0})/64*64);
         uint64_t seed=42;
