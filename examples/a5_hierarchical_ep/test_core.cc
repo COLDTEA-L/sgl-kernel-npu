@@ -1,5 +1,8 @@
 #include "core.h"
 #include "schedule.h"
+#ifdef HEP_TEST_COMPACT_PLAN
+#include "fast_plan_topology.h"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -52,7 +55,15 @@ void Exchange(std::vector<Rank>& ranks,bool multipath=true,bool planOnly=false) 
     const uint32_t world=ranks.size();
     for(auto& r:ranks) for(uint32_t s=0;s<world;++s)
         std::copy(ranks[s].counts.begin(),ranks[s].counts.end(),r.matrix.begin()+s*hep::CountPitch(r.c));
-    for(auto& r:ranks) hep::Plan(r.c,r.mem(),multipath&&hep::NeedsMultipath(r.state.phase));
+    for(auto& r:ranks) {
+#ifdef HEP_TEST_COMPACT_PLAN
+        const auto topology=hep::BuildFastTopology(r.c,r.paths.data(),r.nodes.data(),r.capacities.data());
+        hep::FastWork work{};
+        hep::PlanConfigured(r.c,r.mem(),multipath&&hep::NeedsMultipath(r.state.phase),&topology,&work);
+#else
+        hep::Plan(r.c,r.mem(),multipath&&hep::NeedsMultipath(r.state.phase));
+#endif
+    }
     for(uint32_t s=0;s<world;++s) for(uint32_t d=0;d<world;++d) {
         auto& src=ranks[s];auto& dst=ranks[d];
         const auto choice=hep::PayloadChoice(src.choices[s*world+d],planOnly);

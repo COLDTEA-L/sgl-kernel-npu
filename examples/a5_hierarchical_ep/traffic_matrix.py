@@ -91,7 +91,10 @@ def summarize_runs(ranks):
         runs.append(dict(step=ref['step'], policy=ref['policy'], round=ref['round'],
             event_p50_us=statistics.median(s[0] for s in slowest),
             host_p50_us=statistics.median(s[1] for s in slowest), slowest_samples=slowest,
-            alternate_bytes=sum(r[n]['alternate_bytes'] for r in ranks)))
+            alternate_bytes=sum(r[n]['alternate_bytes'] for r in ranks),
+            planned_alternate_bytes=(sum(r[n]['planned_alternate_bytes'] for r in ranks)
+                if all('planned_alternate_bytes' in r[n] for r in ranks) else None),
+            traffic_scope='sum_all_ranks'))
     comparisons = []
     for step in dict.fromkeys(r['step'] for r in runs):
         d = statistics.mean(r['event_p50_us'] for r in runs if r['step']==step and r['policy']=='direct')

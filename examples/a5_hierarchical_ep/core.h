@@ -62,6 +62,21 @@ template<typename T> HEP_FN void Store(HEP_GM T* destination, const T& value) {
     auto* src = reinterpret_cast<const uint8_t*>(&value);
     for (uint32_t i=0; i<sizeof(T); ++i) dst[i]=src[i];
 }
+// Planner records are naturally aligned. Avoid the generic byte-wise HBM
+// accesses in the scalar control path (20/24 byte operations per record).
+HEP_FN Path Read(HEP_GM const Path* p) {
+    return {p->valid,p->kind,p->helper,p->resource0,p->resource1};
+}
+HEP_FN Choice Read(HEP_GM const Choice* p) {
+    return {p->directBytes,p->relayBytes,p->path};
+}
+HEP_FN void Store(HEP_GM Choice* p,const Choice& v) {
+    p->directBytes=v.directBytes;p->relayBytes=v.relayBytes;p->path=v.path;
+}
+HEP_FN void Store(HEP_GM PlanStats* p,const PlanStats& v) {
+    p->before=v.before;p->after=v.after;p->accepted=v.accepted;
+    p->moves=v.moves;p->halfPeak=v.halfPeak;p->policy=v.policy;
+}
 struct Memory {
     HEP_GM uint8_t* send;
     HEP_GM uint8_t* recv;
@@ -513,7 +528,7 @@ HEP_FN void L1WaterPlan(Config c,Memory m,PlanStats* report) {
         }
 }
 
-HEP_FN void Plan(Config c, Memory m, bool multipath = true, HEP_GM PlanStats* stats = nullptr) {
+HEP_FN void PreparePlan(Config c,Memory m) {
     const uint32_t pitch = CountPitch(c);
     for (uint32_t s = 0; s < c.world; ++s)
         if (m.matrix[uint64_t(s) * pitch + c.world]) m.state->error = Max(m.state->error, m.matrix[uint64_t(s) * pitch + c.world]);
@@ -531,6 +546,9 @@ HEP_FN void Plan(Config c, Memory m, bool multipath = true, HEP_GM PlanStats* st
         if (total > c.capacity) m.state->error = Max(m.state->error, Capacity);
     }
     m.state->received = m.state->error ? 0 : received;
+}
+HEP_FN void Plan(Config c, Memory m, bool multipath = true, HEP_GM PlanStats* stats = nullptr) {
+    PreparePlan(c,m);
     DirectPlan(c,m,multipath);
     PlanStats report{};
     if(multipath) {

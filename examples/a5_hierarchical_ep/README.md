@@ -52,7 +52,7 @@ helper 使用最终目标地址的 EID Write，不分配应用层 relay payload 
 | metadata 通信 | Dispatch 两轮全 EP 计数；Combine 默认零计数交换 + 一轮 64B/rank 预算/错误控制，尚未压成节点摘要 |
 | AIV 并行 | Dispatch / Combine 独立配置 1/2/4/8/16 blocks，默认 1/1；不增加 kernel 启动 |
 | planner 放置 | 每 rank 的 AIV 重放本物理节点相同的选择过程；不搜索其他节点的流 |
-| planner 范围 | 比较 direct、固定 50% 候选及最多 6 个本机目标；实际字节数取当前阶段 dtype |
+| planner 范围 | 机内纯 L1 使用 UB 排序注水；helper 等一般图用有界搜索；均比较 direct / 固定 50% 候选，字节数取当前 dtype |
 | 批量传输 | 多 peer payload 在等待完成之前发起；不存在 Host 逐 peer Submit/Wait |
 | 背景预算 | 调用方提供的同窗 TX/RX 字节数；不是硬件流量计的自动采集 |
 | 额外量化 | BF16 输入转 MXFP8 时仍调用独立官方量化算子；预量化输入不增加量化下发 |
@@ -67,7 +67,7 @@ Python 适配器为处理 torch_npu host task queue，会同步 producer 并分�
 
 当前阶段的计数、dtype 字节数和 TX/RX 背景预算组成资源负载。规划目标是**当前物理机器**所有本地 L0 有向边及 L1 TX/RX 资源的最大 `Time(load, capacity)`，不受其他机器无关瓶颈否决。固定跨机流量占用本机 TX/RX 的部分仍计费；只改变本机内的可选路径。
 
-每次比较全 direct、固定 50% 候选和有界动态目标。固定候选按目录第一个合法 alternate 分出半数（向下对齐 64B），无候选的流保留 direct；它是当前真实目录上的对照，**不是模拟器八独立端口表的复现**。动态搜索依次尝试基线峰值的 50%、75%、87.5%、93.75%、96.875%、98.4375%，为本机所有流共同分配路径与字节，只有完整方案降低峰值并优于固定候选才替换。失败的部分方案不发布；最终峰值不高于 direct 或固定候选。确定性、有界搜索不保证全局最优；搜索失败不证明不存在更优方案。
+每次比较全 direct、固定 50% 候选和动态目标。固定候选按目录第一个合法 alternate 分出半数（向下对齐 64B），无候选的流保留 direct；它是当前真实目录上的对照，**不是模拟器八独立端口表的复现**。纯 L1、均匀容量、每机≤8卡时用 UB 排序注水；非均匀 L1 用参考二分；含 helper 的一般图依次尝试基线峰值的 50%、75%、87.5%、93.75%、96.875%、98.4375%。只有完整方案降低本机峰值并优于固定候选才替换。失败的部分方案不发布；最终峰值不高于 direct 或固定候选。一般图的有界搜索不保证全局最优；搜索失败不证明不存在更优方案。
 
 `execution_metrics()` 新增 `model_peak_before/after`、`half_split_peak`、`selected_policy`（0 direct / 1 固定半分 / 2 动态）、`plan_accepted`、`node_alternate_flows`。它们是本机聚合指标，同机各 rank 相同，不能跨 rank 累加。峰值是归一化服务量，不是微秒；不包含 AIV 规划、pack/归并或握手时间。实际净收益仍用第 6 步测量。
 
@@ -139,9 +139,11 @@ Python 构造参数：`dispatch_aiv=1, combine_aiv=1, reuse_counts=True`。两�
 
 本版把 `Plan()` 里的 AIV 标量自拷贝迁移到 CCU grouped copy：先提交远端写，再做本地拷贝，最后统一等待；Dispatch、Combine 和矩阵微基准共用这条路径，不增加 kernel 下发或 gate。AIV 仍负责规划及必要的 pack/量化/归并。
 
-仅共享 L1 TX/RX 的拓扑新增8轮有界水位搜索，按流量、容量和背景动态决定每条流的 direct/alternate 比例；helper 一般图保留通用搜索。固定半分仍是候选基线，不硬编码所有流1:1。模型最优不等于物理性能最优。
+仅共享 L1 TX/RX、容量=1000、每机≤8卡的拓扑默认用 compact planner：初始化缓存拓扑，每轮在1120B UB中排序注水，取消8轮HBM二分和世界大小的计划表重建；非均匀容量及helper保留参考规划。EP8/16/32/64/128仍按物理节点规划，跨机固定流量与背景继续占本机TX/RX预算。固定半分仍是候选基线，不硬编码所有流1:1。模型最优不等于物理性能最优。
 
 本轮按 [MATRIX_VALIDATION.md](MATRIX_VALIDATION.md) 第1、2、2a、3、4a步验证；完整 MoE 回归继续使用 FUSED_VALIDATION 对应步骤，保持当前分支。开发端无 NPU，编译和CPU测试不能替代上卡证明。
 
 
 Planner开销隔离：矩阵入口新增 `--planner-ablation`，按 direct / plan_only / multipath / multipath / plan_only / direct 测量。`plan_only` 完整运行AIV规划但发布全direct，保留候选指标并单独读回实际发布的命令。按 [MATRIX_VALIDATION.md 第4b步](MATRIX_VALIDATION.md#4b-planner-开销三组对照本轮重点) 获取 B−A、C−B、C−A；不要把端到端消融差值称为纯planner kernel耗时。新增API `hep_matrix_run_mode`，旧 `hep_matrix_run` 的0/1语义保持不变，需重编译两个库。
+
+最新优化和低于10µs的验收目标见 `MATRIX_VALIDATION.md` 第4c步；`--reference-planner` 可在同一构建内关闭 compact 求解器作对照。服务器CPU算法开销约降低九成，但这不是AIV时延证明；需CANN9.3实测。初始化 `HEP_PLANNER_PROFILE compact_l1=1` 只表示选择了该实现，不表示性能达标。

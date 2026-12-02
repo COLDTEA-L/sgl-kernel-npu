@@ -61,7 +61,8 @@ class MatrixTools(unittest.TestCase):
                 # Planner costs 30us; routing saves 10us; net regression 20us.
                 latency={'direct':100, 'plan_only':130, 'multipath':120}[policy] if rank else 1
                 runs.append(dict(step=40,round=i,policy=policy,
-                    samples=[[latency,latency+2]]*3,alternate_bytes=7 if policy=='multipath' else 0))
+                    samples=[[latency,latency+2]]*3,alternate_bytes=14 if rank and policy=='multipath' else 0,
+                    planned_alternate_bytes=14 if rank and policy!='direct' else 0))
             ranks.append(runs)
         aggregate,comparisons=summarize_runs(ranks)
         c=comparisons[0]
@@ -73,6 +74,8 @@ class MatrixTools(unittest.TestCase):
         self.assertEqual(c['host_net_increment_us'],20)
         self.assertAlmostEqual(c['reduction_pct'],-20)
         self.assertEqual([r['alternate_bytes'] for r in aggregate],[0,0,14,14,0,0])
+        self.assertEqual([r['planned_alternate_bytes'] for r in aggregate],[0,14,14,14,14,0])
+        self.assertTrue(all(r['traffic_scope']=='sum_all_ranks' for r in aggregate))
         ranks[1][2]['policy']='plan_only'
         with self.assertRaises(ValueError): summarize_runs(ranks)
 

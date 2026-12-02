@@ -38,6 +38,7 @@ def main():
     p.add_argument('--manifest')
     p.add_argument('--enable-l1', action='store_true')
     p.add_argument('--planner-ablation', action='store_true', help='A/B/C/C/B/A: direct, plan-only, multipath; same transport and input')
+    p.add_argument('--reference-planner', action='store_true', help='disable compact UB L1 solver; retain generic reference planner for same-build comparisons')
     p.add_argument('--register-only', action='store_true', help='create and register all three production profiles, then close; no payload execution or performance result')
     p.add_argument('--background-bytes', type=int, default=0)
     p.add_argument('--warmup', type=int, default=10)
@@ -74,6 +75,7 @@ def main():
         raise ValueError('matrix row/column sum exceeds uint32 arena capacity')
     # tokens=1 is a setup placeholder, never a traffic count. Raw record width
     # fits this BF16 arena; Matrix mode overrides the production wire stride.
+    os.environ['HEP_REFERENCE_PLANNER']='1' if args.reference_planner else '0'
     ep = HierarchicalEP(1, one//2, 1,
         [r//args.group_size for r in range(world)], [r//args.ranks_per_node for r in range(world)],
         dies=dies, capacity=capacity, max_paths=args.max_paths, enable_l1=args.enable_l1,

@@ -4,7 +4,7 @@ namespace hep {
 struct Layout {
     uint64_t send, recv, accum, counts, matrix, offsets, index, mapping, state,
         choices, loads, paths, capacities, groups, nodes, xnMap, lastChoices, metrics, countCache, cacheEpoch, control, controlMatrix,
-        tasks, heads, tails, next, waitTrace, bytes;
+        tasks, heads, tails, next, waitTrace, fastTopology, bytes;
 };
 struct Device {
     Config config;

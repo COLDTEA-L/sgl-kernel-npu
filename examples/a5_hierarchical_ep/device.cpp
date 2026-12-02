@@ -2,9 +2,11 @@
 #include <kernel_operator.h>
 #define HEP_FN __aicore__ inline
 #define HEP_GM __gm__
+#define HEP_LOCAL __ubuf__
 #include "device.h"
 #include "parallel.h"
 #include "self_copy_plan.h"
+#include "fast_plan.h"
 
 __aicore__ inline hep::Memory GetMemory(hep::Device d) {
     auto a = d.arena;
@@ -138,7 +140,17 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
     }
     const bool planning=hep::NeedsMultipath(m.state->phase);
     const auto beforeBytes=m.state->relayBytes,beforeFlows=m.state->relayFlows;
-    hep::Plan(c,m,planning&&!d.directOnly,planning?&Metrics(d)->plan:nullptr);
+    // Reserved per-core UB slice, used only by scalar planner on core 0.
+    // Pack/merge currently use GM and no UB; keep this range reserved if those
+    // kernels gain vector buffers. No TPipe setup or extra launch per phase.
+    constexpr uint32_t plannerUbOffset=32768;
+    static_assert(plannerUbOffset+sizeof(hep::FastWork)<=65536,"planner UB reservation");
+    AscendC::LocalTensor<uint64_t> plannerUb(AscendC::TPosition::VECCALC,
+        plannerUbOffset,sizeof(hep::FastWork)/sizeof(uint64_t));
+    auto* plannerWork=reinterpret_cast<__ubuf__ hep::FastWork*>(plannerUb.GetPhyAddr());
+    hep::PlanConfigured(c,m,planning&&!d.directOnly,
+        reinterpret_cast<__gm__ const hep::FastTopology*>(d.arena+d.layout.fastTopology),
+        plannerWork,planning?&Metrics(d)->plan:nullptr);
     if(planning) {
         Metrics(d)->planCalls=d.directOnly?0:1;Metrics(d)->planPhase=m.state->phase;
     }

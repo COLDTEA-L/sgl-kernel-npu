@@ -22,7 +22,7 @@ set -o pipefail
 bash build.sh 2>&1 | tee logs/build_matrix.log
 ```
 
-要求 `SELF_COPY_PLAN_PASS`、`WATERFILL_PASS`、原有 CPU、GLOBAL_PLAN、ABI、BUILD PASS，以及 `MATRIX_CPU_PASS`、5 项 Python matrix tools 测试通过。必须原地重编译 host/device 两个库；内部 Config 扩展了 raw stride，旧二进制不能混用。三个 CCU profile 分别独立注册，标记 `kernels=3`，其中 matrix profile 复用生产 builder，仅 `stages=1`；正式 Dispatch/Combine 仍各自一次 AIV＋一次 CCU 执行。
+要求 `SELF_COPY_PLAN_PASS`、`WATERFILL_PASS`、`FAST_PLAN_PASS`、`COMPACT_DISPATCH_COMBINE_PASS`、原有 CPU、GLOBAL_PLAN、ABI、BUILD PASS，以及 `MATRIX_CPU_PASS`、5 项 Python matrix tools 测试通过。必须原地重编译 host/device 两个库；内部 Layout 新增只读拓扑区，旧二进制不能混用。三个 CCU profile 分别独立注册，标记 `kernels=3`，其中 matrix profile 复用生产 builder，仅 `stages=1`；正式 Dispatch/Combine 仍各自一次 AIV＋一次 CCU 执行。
 
 ## 2. 双卡短回归：零流量、非对称、自发自收、空发送 rank
 
@@ -142,13 +142,13 @@ BF16 重复一次，使用不同输出文件。先完成代表步骤，再用 `-
 
 - 单独比较新旧版本 direct，可评估自拷贝路径改动，但须同机同配置、相近空闲窗口重复；不能把该变化叫多路径收益。
 - 如果重做“去对角线”诊断，使用另一份文件和输出，明确标记消融；不能当真实矩阵结果。比例搜索改变了，不能继续要求本版 alternate 字节等于旧版。
-- 对 step0，默认容量=1000、background=0、只有 L1 候选时，CPU 回放 MXFP8 峰值 `4345216 -> 3309760`、BF16 `8376320 -> 6380352`，均 5 条分流、policy=2。它是约 23.83% 的模型下降，非硬件加速承诺。硬件 catalog 有 helper 时可能走通用策略，结果可不同。
+- 对 step0，默认容量=1000、background=0、只有 L1 候选时，旧二分参考 planner 的 MXFP8 峰值 `4345216 -> 3309760`、BF16 `8376320 -> 6380352`，均 5 条分流、policy=2。新版默认 compact solver 见第4c步，峰值及分流量略有变化，不要求与旧二分值逐字相等。模型下降不是硬件加速承诺。硬件 catalog 有 helper 时走通用策略。
 - 需要 profiler 区分计数、规划、XN 发布、本地拷贝、远端完成等待。CCU 图已按“远端发起→本地 grouped copy→远端完成等待”编排；只有硬件时间线才能验证重叠程度，二者仍共享部分 HBM/IO 资源。
 - 当前分支重编译后，继续执行 `FUSED_VALIDATION.md` 第 2、3、4、5 步，覆盖 BF16/BF16、MXFP8/BF16、计数复用开关、错误传播与100轮。**不要执行该文档第1步切回旧分支**。当前注册是3个 profile，完整 Dispatch/Combine 仍各启动1个 CCU profile＋1个AIV kernel。
 
 ### 4b. Planner 开销三组对照（本轮重点）
 
-本版保留 `3d09358` 的 CCU 自拷贝重叠和动态水位比例，并新增 `--planner-ablation`。先按第1、2、2a、3步完成编译和正确性；本轮可直接做本节，不必先跑第4步的87步性能测试。CANN使用工作容器现有9.3.0，不降级。
+本版保留 CCU 自拷贝重叠和 `--planner-ablation`，默认使用第4c步的 compact planner，符合条件时由自动检查启用。先按第1、2、2a、3步完成编译和正确性；本轮可直接做本节，不必先跑第4步的87步性能测试。CANN使用工作容器现有9.3.0，不降级。
 
 | 组别 / JSON policy | 资源规划 | 发布给 CCU 的 payload |
 |---|---|---|
@@ -196,15 +196,43 @@ BF16重复一次，改 `--dtype bf16` 和输出名；两种dtype至少各重跑�
 
 - `metrics_scope=planner_candidate`：B/C 的 metrics 含预测峰值、候选分流量；B可能 `plan_accepted=1`，并不代表实际分流。
 - `plan_scope=published_commands`：`plan` 从设备读回实际发布的选择，`alternate_bytes` 是其汇总。B必须为0；C与其候选分流量一致。
-- `planned_alternate_bytes` 与日志中的 `published_alternate_bytes` 分开保存；不能只看到B的候选relay指标就声称B走了多路径。
+- `rank_runs[rank]` 和逐 rank 日志里的 `planned_alternate_bytes` / `published_alternate_bytes` 都是该 rank 的量。rank0=0 不代表全机不分流。聚合 `runs[]` 的 `planned_alternate_bytes` 与 `alternate_bytes` 均汇总所有 rank，标记 `traffic_scope=sum_all_ranks`；B的前者可非零、后者必须为0。
 
 返回实际SHA、输入SHA256、完整JSON、各step/dtype的A/B/C P50及三个差值、B/C候选一致性和B零发布分流检查结果。若注册/字节校验/同步失败，停在该步骤并保留API、rank、die、trace，不继续计性能。先完成这四个step×dtype组合，不需要扩展87步。
+
+### 4c. Compact planner：以新增开销低于 10µs 为验证目标
+
+本次优化保持计数、gate、XN 发布和 CCU payload 程序不变，不把小流量强制退回 direct 来掩盖 planner 成本。优化包括：
+
+- 初始化时检查不可变的拓扑形状，缓存本物理节点的 rank 和 L1 路径索引；不会把每轮流量/规划移到 CPU。
+- AIV core0 每轮读取当前矩阵与 background，在 1120 字节 UB 工作区中计算；每个端口最多排序7条机内流，一次前缀扫描求水位，取所有 TX/RX 和无 alternate 边的共同下界。取消8轮 HBM二分试算及反复整张 choices/loads 重建。
+- 当前容量=1000时按64B量子求解；固定跨机 TX/RX 与外部背景都计入。仍比较 direct、固定半分和动态注水，只有本机全局模型峰值严格下降才接受。非对齐背景最多引入一个64B水位量子，CPU对照要求不劣于 direct/half，且不超过旧参考峰值+63B。
+- 最后仅写本 rank 需要发布的 choices；对齐的 Path/Choice/PlanStats 改为字段宽度读写，避免逐字节 HBM访问。
+
+快速路径适用于**每物理节点最多8卡、独立L0 direct + 共享L1 TX/RX、容量均为1000**。EP8单机与EP16/32/64/128多机均可启用，节点不必连续编号。节点更大、helper候选、非均匀容量或极大背景预算会回退到原参考规划器，保持功能；这些回退情形尚不承诺10µs。UB固定预留 `[32768, 32768+sizeof(FastWork))`，当前pack/merge不用UB；以后向量化时必须避免复用该区间。
+
+**验证顺序：** 第1步编译 → 第4b双卡短回归 → 第3步EP8短回归追加 `--planner-ablation` → 第4b的step0/40、MXFP8/BF16性能。纯L1配置要求8个rank均有 `HEP_PLANNER_PROFILE compact_l1=1 node_ranks=8 solver=sorted_waterfill`（中间可能有其他字段）；否则先保留日志说明为何没有启用，不能把通用 fallback 结果当作 compact 性能。
+
+在同一提交、相近空闲窗口，重复上述性能命令并追加 **`--reference-planner`**，输出改为 `logs/reference_planner_<dtype>_r1.json`；默认新版本输出 `logs/compact_planner_<dtype>_r1.json`。参考模式应打印 `compact_l1=0 reference_requested=1`。推荐独立进程顺序 compact→reference→reference→compact，输出r1/r2，全部保留原始对角线。每个进程内部仍为 A/B/C/C/B/A，B/C必须同候选；**不同 solver 的候选无需完全相同**。此参考模式包含本次通用字段访存优化，不能称为旧提交的逐指令复现。
+
+验收报告列每个 step/dtype/solver 的 A/B/C event P50、B−A、C−B、C−A、两轮重复差异以及全rank计划/发布分流量。目标是 compact 的 **B−A <10µs** 并改善 C−A；不能用CPU结果代替这一验收，也不能把B−A称作纯Plan指令周期。若A基线在不同进程显著漂移，应重测空闲窗口；若B−A仍超标，报告原始结果并用device profiler区分PreparePlan、求解与命令发布，不宣称达标。
+
+开发侧服务器Docker CPU结果（单核、每模式7批×1000次，取批均值中位数）：
+
+| 输入 | 参考 B−A | Compact B−A | 模型 after 参考→compact |
+| --- | ---: | ---: | --- |
+| EP8 step0 MXFP8 | 6.93µs | 0.73µs | 3309760 → 3307648 |
+| EP8 step40 MXFP8 | 8.39µs | 0.91µs | 17665856 → 17592640 |
+| EP8 step0 BF16 | 6.93µs | 0.73µs | 6380352 → 6376128 |
+| EP8 step40 BF16 | 8.40µs | 0.91µs | 34054784 → 33913472 |
+
+复现命令：`g++ -std=c++17 -O2 -Wall -Wextra -Werror benchmark_planner_cpu.cc -o build/benchmark_planner_cpu && ./build/benchmark_planner_cpu`，在服务器Docker执行。脚本EP8矩阵来自提供的step0/40；EP32只是四份机内矩阵+每条跨机边1条记录的构造负载，测得增量约15.5–17.3µs→1.0–1.2µs，**不是EP32真实流量收益，也不是AIV时间**。
 
 ## 本版实现与证据边界
 
 `Plan()` 现在只规划，不复制本地 payload。AIV 向 XN 发布 self 段地址和分组参数；CCU 先发所有远端 direct/alternate 写，再使用旧 EP8 同样的 8×32KiB `LoopGroup` 执行本地 HBM→MS→HBM，最后等待远端完成。所有 payload，包括 self，都受全 rank 错误握手保护；Done 仅在本地和远端均完成后发布。每阶段增加7次 self 命令 XN 写入，peer XN 数量不变，Host 下发、计数和 gate 轮次不变。relay 中转仍不落 helper HBM，本地输出复制不属于 relay staging。
 
-共享 L1 快速规划采用容量归一化水位：每条 direct 保留不超过目标水位对应的字节，其余按64B向上对齐分流；同时检查共享 TX/RX 的剩余预算，包含跨机固定流量及背景。最多8轮二分＋一次最终可行计划重建。限定模型的目标区间误差不超过初始上界的1/256（整数分数向上取整），比例逐流动态确定。含 helper 的一般图继续使用有界贪心目标搜索，不声称全局最优。最终方案不劣于 direct 与固定半分模型基线；这不保证实际时延改善，实际 pgeid 容量仍未校准。
+共享 L1 默认使用第4c节的UB排序注水；参考模式保留最多8轮二分＋最终重建，非均匀容量也沿用参考模型。两者比例均逐流动态确定，包含跨机固定流量及背景。含 helper 的一般图继续使用有界贪心目标搜索，不声称全局最优。最终方案不劣于 direct 与固定半分模型基线；这不保证实际时延改善，实际 pgeid 容量仍未校准。
 
 开发侧只有 CPU 和 CANN9.2 编译环境，没有 NPU；CANN9.3 仍必须重新编译、注册和执行以上测试。CPU 覆盖 EP8/16/32/64/128 节点隔离、共享 TX/RX 与背景、缺失候选和 helper 回退、随机容量下与精确模型的差距、self 分组/尾部/大于2GiB参数；这些不能替代硬件执行。
 

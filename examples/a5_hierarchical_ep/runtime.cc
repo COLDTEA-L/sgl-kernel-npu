@@ -2,6 +2,7 @@
 #include "device.h"
 #include "channel_protocol.h"
 #include "self_copy_plan.h"
+#include "fast_plan_topology.h"
 #include <acl/acl.h>
 #include <hccl/hccl.h>
 #include <hccl/hccl_comm.h>
@@ -394,6 +395,7 @@ struct Runtime {
     std::vector<Peer> peers;
     CcuKernelHandle fullCountsKernel=0,cachedCombineKernel=0,singleStageKernel=0;
     std::vector<uint64_t> xnAddresses;
+    std::vector<uint32_t> plannerCapacities;
     uint64_t token=0, sequence=0;
     int32_t deviceId=-1;
     uint32_t localDie=0;
@@ -454,7 +456,8 @@ struct Runtime {
         l.control=take(64);l.controlMatrix=take(c.world*64ULL);
         l.tasks=take(c.capacity*4ULL);l.heads=take(c.capacity*4ULL);
         l.tails=take(c.capacity*4ULL);l.next=take(c.capacity*4ULL);
-        l.waitTrace=take(sizeof(hep::WaitTrace));l.bytes=total;
+        l.waitTrace=take(sizeof(hep::WaitTrace));
+        l.fastTopology=take(sizeof(hep::FastTopology));l.bytes=total;
         void* allocation=nullptr;
         aclrtMallocAttrValue module{}; module.moduleId=3;
         aclrtMallocAttribute attr{ACL_RT_MEM_ATTR_MODULE_ID,module};
@@ -465,8 +468,8 @@ struct Runtime {
         CHECK(HcommCcuGetMemToken(device.arena,total,&token));
         Upload(l.groups,groups.data(),groups.size()*4);
         Upload(l.nodes,nodes.data(),nodes.size()*4);
-        std::vector<uint32_t> capacities(c.resources,1000);
-        Upload(l.capacities,capacities.data(),capacities.size()*4);
+        plannerCapacities.assign(c.resources,1000);
+        Upload(l.capacities,plannerCapacities.data(),plannerCapacities.size()*4);
         std::printf("HEP_ARENA rank=%u bytes=%lu capacity=%u world=%u\n",c.rank,total,c.capacity,c.world);
         std::fflush(stdout);
     }
@@ -581,6 +584,12 @@ struct Runtime {
                     c.rank,c.world,dies[c.rank]);
         std::fflush(stdout);
         Upload(device.layout.paths,global.data(),global.size()*sizeof(hep::Path));
+        auto compact=hep::BuildFastTopology(c,global.data(),nodes.data(),plannerCapacities.data());
+        const char* reference=std::getenv("HEP_REFERENCE_PLANNER");
+        if(reference && std::strcmp(reference,"1")==0) compact.enabled=0;
+        Upload(device.layout.fastTopology,&compact,sizeof(compact));
+        std::printf("HEP_PLANNER_PROFILE rank=%u compact_l1=%u node_ranks=%u ub_bytes=%zu solver=sorted_waterfill reference_requested=%u\n",
+            c.rank,compact.enabled,compact.count,sizeof(hep::FastWork),unsigned(reference && std::strcmp(reference,"1")==0));
         std::vector<ChannelHandle> channels(descriptions.size());
         std::printf("HEP_CHANNEL_ACQUIRE rank=%u channels=%zu\n",c.rank,channels.size());
         std::fflush(stdout);
