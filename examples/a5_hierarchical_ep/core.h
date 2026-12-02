@@ -11,7 +11,7 @@ namespace hep {
 enum Error : uint64_t { Ok, BadRoute, Capacity, BadRecord, DeviceTimeout };
 enum Stage : uint32_t { DispatchPrimary, DispatchExpand, CombinePrimary, CombineReturn };
 enum Field : uint32_t { SourceAddress, ReceiveAddress, DirectBytes, RelayBytes, PathIndex,
-    Epoch, Done, CommandMode, ErrorStatus, XnCount };
+    Epoch, Done, CommandMode, ErrorStatus, SelfChunks, SelfGo0, SelfGo1, SelfGo2, SelfGo3, XnCount };
 // Five independent command variables per peer; epoch/done are per operator phase.
 constexpr uint32_t PeerFields = 5;
 HEP_FN uint32_t PeerSlot(uint32_t peer, uint32_t field) { return XnCount + peer * PeerFields + field; }
@@ -428,6 +428,86 @@ HEP_FN bool TryGlobalTarget(Config c,Memory m,uint64_t target) {
     // Includes every local L0 edge and local TX/RX port, with fixed traffic.
     return ResourcePeak(c,m)<=target;
 }
+// Fast path: independent direct L0 edges plus one shared L1 TX/RX pair per
+// source/destination. Different endpoint channels sharing those resources are
+// equivalent here. Any helper/cross-linked alternative uses the general solver.
+HEP_FN bool L1WaterShape(Config c,Memory m) {
+    for(uint32_t s=0;s<c.world;++s) if(InPlanNode(c,m,s))
+        for(uint32_t d=0;d<c.world;++d) if(s!=d&&InPlanNode(c,m,d)) {
+            const uint64_t f=uint64_t(s)*c.world+d;
+            const auto base=Read(m.paths+f*c.maxPaths);
+            if(base.resource0!=f||base.resource1!=f) return false;
+            uint32_t chosen=0;
+            for(uint32_t p=1;p<c.maxPaths;++p) {
+                const auto alt=Read(m.paths+f*c.maxPaths+p);
+                if(!alt.valid) continue;
+                if(alt.resource0!=c.world*c.world+2*s||alt.resource1!=c.world*c.world+2*d+1) return false;
+                if(!chosen) chosen=p;
+            }
+            m.choices[f].path=chosen;
+        }
+    return true;
+}
+// A water level T leaves min(bytes, direct_capacity*T) on each direct edge.
+// Move ONLY the excess (rounded up to 64B) onto L1. This is the minimum L1
+// load possible at T, so TX/RX feasibility is exact for L1WaterShape. No full
+// world-resource reset or helper search per trial. loads retain fixed traffic.
+HEP_FN bool TryL1Water(Config c,Memory m,uint64_t target,uint64_t* peak) {
+    uint64_t result=0;
+    for(uint32_t s=0;s<c.world;++s) if(InPlanNode(c,m,s)) {
+        const auto tx=c.world*c.world+2*s;
+        auto load=m.loads[tx];
+        const auto budget=ByteBudget(target,m.capacities[tx]);
+        if(load>budget) return false;
+        for(uint32_t d=0;d<c.world;++d) if(s!=d&&InPlanNode(c,m,d)) {
+            const uint64_t f=uint64_t(s)*c.world+d;
+            const uint64_t bytes=m.matrix[uint64_t(s)*CountPitch(c)+d]*WireStride(c,m.state->phase);
+            const auto directBudget=ByteBudget(target,m.capacities[f]);
+            const auto excess=bytes>directBudget?bytes-directBudget:0;
+            const uint64_t move=(excess/64+(excess%64!=0))*64;
+            if(move>bytes||(move&&!m.choices[f].path)||move>budget-load) return false;
+            m.choices[f].directBytes=bytes-move;m.choices[f].relayBytes=move;
+            load+=move;result=Max(result,Time(bytes-move,m.capacities[f]));
+        }
+        result=Max(result,Time(load,m.capacities[tx]));
+    }
+    for(uint32_t d=0;d<c.world;++d) if(InPlanNode(c,m,d)) {
+        const auto rx=c.world*c.world+2*d+1;
+        auto load=m.loads[rx];const auto budget=ByteBudget(target,m.capacities[rx]);
+        if(load>budget) return false;
+        for(uint32_t s=0;s<c.world;++s) if(s!=d&&InPlanNode(c,m,s)) {
+            const auto move=m.choices[uint64_t(s)*c.world+d].relayBytes;
+            if(move>budget-load) return false;
+            load+=move;
+        }
+        result=Max(result,Time(load,m.capacities[rx]));
+    }
+    *peak=result;return true;
+}
+HEP_FN void L1WaterPlan(Config c,Memory m,PlanStats* report) {
+    uint64_t low=0,high=report->after,peak=0;
+    // Eight trials bound the target interval by initial_upper/256. Discrete
+    // byte alignment is included in feasibility, not rounded after selection.
+    for(uint32_t i=0;i<8&&high>low;++i) {
+        const uint64_t target=low+(high-low)/2;
+        if(TryL1Water(c,m,target,&peak)) high=peak;
+        else low=target+1;
+    }
+    // Re-run the feasible upper endpoint: the last trial may have failed and
+    // left a partial plan. Never publish it. Baseline upper is always feasible.
+    if(!TryL1Water(c,m,high,&peak)) return;
+    if(peak>=report->after) return;
+    report->after=peak;report->policy=2;
+    for(uint32_t s=0;s<c.world;++s) if(InPlanNode(c,m,s))
+        for(uint32_t d=0;d<c.world;++d) if(s!=d&&InPlanNode(c,m,d)) {
+            const uint64_t f=uint64_t(s)*c.world+d;const auto move=m.choices[f].relayBytes;
+            m.loads[f]-=move;
+            m.loads[c.world*c.world+2*s]+=move;
+            m.loads[c.world*c.world+2*d+1]+=move;
+            if(!move) m.choices[f].path=0;
+        }
+}
+
 HEP_FN void Plan(Config c, Memory m, bool multipath = true, HEP_GM PlanStats* stats = nullptr) {
     const uint32_t pitch = CountPitch(c);
     for (uint32_t s = 0; s < c.world; ++s)
@@ -454,9 +534,12 @@ HEP_FN void Plan(Config c, Memory m, bool multipath = true, HEP_GM PlanStats* st
         if(!m.state->error&&report.halfPeak<report.before) {
             report.after=report.halfPeak;report.policy=1;
         }
-        // Compare a fixed 50% candidate and six bounded node-wide targets.
-        // Dynamic selection must beat BOTH direct and a useful half-split plan.
-        if(!m.state->error&&report.before) for(uint32_t divisor=2;divisor<=64;divisor*=2) {
+        DirectPlan(c,m,true);
+        const bool water=!m.state->error&&report.before&&L1WaterShape(c,m);
+        if(water) L1WaterPlan(c,m,&report);
+        // General helper graph: deterministic bounded target heuristic. A
+        // greedy failure is not a proof of infeasibility on this graph.
+        if(!water&&!m.state->error&&report.before) for(uint32_t divisor=2;divisor<=64;divisor*=2) {
             const uint64_t target=report.before-report.before/divisor;
             if(target>=report.before) continue;
             DirectPlan(c,m,true);
@@ -481,11 +564,6 @@ HEP_FN void Plan(Config c, Memory m, bool multipath = true, HEP_GM PlanStats* st
         }
     }
     if(stats) Store(stats,report);
-    if (!m.state->error) {
-        const uint64_t own = m.matrix[uint64_t(c.rank) * pitch + c.rank];
-        for (uint64_t i = 0; i < own; ++i)
-            CopyRow(m.recv + (m.offsets[c.world + c.rank] + i) * WireStride(c,m.state->phase),
-                    m.send + (m.offsets[c.rank] + i) * WireStride(c,m.state->phase), WireStride(c,m.state->phase));
-    }
+
 }
 } // namespace hep

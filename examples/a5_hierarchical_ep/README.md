@@ -133,3 +133,12 @@ Python 构造参数：`dispatch_aiv=1, combine_aiv=1, reuse_counts=True`。两�
 增加 `--mailbox-probe-rounds 4|64`：创建正常通信环境后，每 rank 单独运行一次 AIV + 一次 CCU，连续进行指定次数的 XN 值发布→CKE→CCU 回显与 Done→AIV 检查。探针直接复用生产 WriteSlot/Signal/Await；执行阶段没有 peer payload 或 peer Notify，初始化仍有 communicator/目录交换。使用独立的新进程运行，必须设置 HEP_DEBUG_WAIT_POLLS；成功后只关闭 handle，不在同一 handle 上继续 Dispatch。探针额外注册的程序仅在调用探针时创建。
 
 正常每算子启动次数仍为 1 AIV + 1 CCU，但逐项缓存维护恢复了控制侧开销；不能沿用批量发布时的性能预期。先验证正确性，再研究有 SDK/硬件依据的发布优化。复测见 FUSED_VALIDATION 第 2d 步。
+
+
+## CCU 自拷贝重叠与动态比例（matrix-comm-test-wip）
+
+本版把 `Plan()` 里的 AIV 标量自拷贝迁移到 CCU grouped copy：先提交远端写，再做本地拷贝，最后统一等待；Dispatch、Combine 和矩阵微基准共用这条路径，不增加 kernel 下发或 gate。AIV 仍负责规划及必要的 pack/量化/归并。
+
+仅共享 L1 TX/RX 的拓扑新增8轮有界水位搜索，按流量、容量和背景动态决定每条流的 direct/alternate 比例；helper 一般图保留通用搜索。固定半分仍是候选基线，不硬编码所有流1:1。模型最优不等于物理性能最优。
+
+本轮按 [MATRIX_VALIDATION.md](MATRIX_VALIDATION.md) 第1、2、2a、3、4a步验证；完整 MoE 回归继续使用 FUSED_VALIDATION 对应步骤，保持当前分支。开发端无 NPU，编译和CPU测试不能替代上卡证明。

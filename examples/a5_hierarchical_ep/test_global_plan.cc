@@ -115,6 +115,62 @@ void HalfBaseline() {
     Check(stats.policy==1&&stats.after*2==stats.before,"retain useful fixed half baseline on tie");
     Check(r.choices[1].directBytes==r.choices[1].relayBytes,"50/50 byte split supported");
 }
+void WaterOracle() {
+    uint64_t seed=79;
+    auto next=[&] {seed=seed*6364136223846793005ULL+1;return seed>>32;};
+    for(uint32_t it=0;it<120;++it) {
+        Rank r(0,8,8,1024,7,hep::Bf16,hep::Bf16);
+        r.state.phase=hep::DispatchExpand;r.c.matrixRecordBytes=64;
+        for(auto& cap:r.capacities) cap=250+(next()%8)*250;
+        for(uint32_t s=0;s<8;++s) {
+            r.matrix[s*hep::CountPitch(r.c)+8+1]=next()%4096;
+            r.matrix[s*hep::CountPitch(r.c)+8+2]=next()%4096;
+            for(uint32_t d=0;d<8;++d) if(s!=d) {
+                r.matrix[s*hep::CountPitch(r.c)+d]=next()%100;
+                r.paths[(s*8+d)*3+1].valid=next()%4!=0;
+            }
+        }
+        // Independent minimum-required-spill oracle, integer service-time bound.
+        auto feasible=[&](uint64_t t) {
+            uint64_t ports[16]{};
+            for(uint32_t s=0;s<8;++s) {
+                ports[2*s]=r.matrix[s*hep::CountPitch(r.c)+9];
+                ports[2*s+1]=r.matrix[s*hep::CountPitch(r.c)+10];
+                for(uint32_t d=0;d<8;++d) if(s!=d) {
+                    const auto b=r.matrix[s*hep::CountPitch(r.c)+d]*64;
+                    const auto budget=t*r.capacities[s*8+d]/1000;
+                    const auto spill=b>budget?((b-budget+63)/64)*64:0;
+                    if(spill&&!r.paths[(s*8+d)*3+1].valid) return false;
+                    ports[2*s]+=spill;
+                    // RX sums initialized separately below to avoid overwriting.
+                }
+            }
+            for(uint32_t d=0;d<8;++d) for(uint32_t s=0;s<8;++s) if(s!=d) {
+                const auto b=r.matrix[s*hep::CountPitch(r.c)+d]*64;
+                const auto budget=t*r.capacities[s*8+d]/1000;
+                ports[2*d+1]+=b>budget?((b-budget+63)/64)*64:0;
+            }
+            for(uint32_t p=0;p<16;++p) if(ports[p]*1000>t*r.capacities[64+p]) return false;
+            return true;
+        };
+        hep::PlanStats stats{};hep::Plan(r.c,r.mem(),true,&stats);Verify(r,stats);
+        uint64_t lo=0,hi=stats.before;
+        while(lo<hi) {auto mid=(lo+hi)/2;if(feasible(mid)) hi=mid;else lo=mid+1;}
+        Check(stats.after>=lo&&stats.after-lo<=(stats.before+255)/256,"water search bound vs exact oracle");
+    }
+    // Reported step0 rank1 row; other rows cannot determine the maximum here.
+    for(uint64_t stride:{5312ULL,10240ULL}) {
+        Rank r(0,8,8,8192,7,hep::Bf16,hep::Bf16);
+        r.c.matrixRecordBytes=stride;r.state.phase=hep::DispatchExpand;
+        const uint64_t row[]={818,696,757,672,556,792,697,520};
+        for(uint32_t d=0;d<8;++d) r.matrix[hep::CountPitch(r.c)+d]=row[d];
+        hep::PlanStats stats{};hep::Plan(r.c,r.mem(),true,&stats);Verify(r,stats);
+        Check(stats.moves==5&&stats.after*100<stats.before*77&&stats.after*100>stats.before*76,"step0 finer split");
+        std::printf("WATER_STEP0_PASS stride=%lu before=%lu after=%lu moves=%lu\n",stride,stats.before,stats.after,stats.moves);
+    }
+    std::puts("WATERFILL_PASS bounded=8 aligned=64 shared_tx_rx=1 (model only)");
+}
+
 void Random() {
     uint64_t seed=43;
     auto next=[&] {seed=seed*6364136223846793005ULL+1;return seed>>32;};
@@ -146,7 +202,7 @@ int main(int argc,char**) {
             if(cap) Check(hep::Time(b+1,cap)>t,"budget inverse tightness");
         }
         for(uint32_t w:{8U,16U,32U,64U,128U}) for(uint32_t p:{1U,2U}) Hot(w,p,argc>1);
-        HalfBaseline();Random();
+        HalfBaseline();Random();WaterOracle();
         std::puts("GLOBAL_PLAN_SUITE_PASS scope=physical_node (CPU model, not hardware or end-to-end speedup)");return 0;
     } catch(const std::exception& e) {std::fprintf(stderr,"GLOBAL_PLAN_FAIL %s\n",e.what());return 1;}
 }

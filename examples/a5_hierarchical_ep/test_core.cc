@@ -60,7 +60,7 @@ void Exchange(std::vector<Rank>& ranks,bool multipath=true) {
         Check(choice.directBytes+choice.relayBytes==(src.state.error?0:src.counts[d]*hep::WireStride(src.c,src.state.phase)),"split coverage");
         Check(choice.directBytes%64==0&&choice.relayBytes%64==0,"split alignment");
         const uint64_t bytes=choice.directBytes+choice.relayBytes;
-        if(!bytes||s==d) continue;
+        if(!bytes) continue; // CPU emulates CCU local copy as well as remote writes.
         const auto* from=src.send.data()+src.offsets[d]*hep::WireStride(src.c,src.state.phase);
         auto* to=dst.recv.data()+dst.offsets[world+s]*hep::WireStride(dst.c,dst.state.phase);
         std::copy(from,from+choice.directBytes,to);

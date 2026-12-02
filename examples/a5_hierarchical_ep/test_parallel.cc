@@ -30,7 +30,7 @@ void CachedExchange(std::vector<Rank>& ranks,const std::vector<std::vector<uint6
         }
         hep::Plan(r.c,r.mem(),hep::NeedsMultipath(r.state.phase));
     }
-    for(auto& src:ranks) for(auto& dst:ranks) if(src.c.rank!=dst.c.rank) {
+    for(auto& src:ranks) for(auto& dst:ranks) {
         const auto choice=src.choices[src.c.rank*world+dst.c.rank];
         const auto bytes=choice.directBytes+choice.relayBytes;
         auto* input=src.send.data()+src.offsets[dst.c.rank]*hep::WireStride(src.c,src.state.phase);

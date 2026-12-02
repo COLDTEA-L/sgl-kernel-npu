@@ -1,4 +1,4 @@
-# 真实矩阵通信入口：修复 5ff2ad2 后的验证
+# 真实矩阵通信入口：CCU 自拷贝重叠与动态比例验证
 
 环境：`yuanwen_dsk` / CANN 9.3.0；不要求降级到 9.2。此分支测 **计数交换＋AIV planner＋CCU raw payload**，不是完整 Dispatch/Combine，不包含专家映射、pack、量化或归并。
 
@@ -22,7 +22,7 @@ set -o pipefail
 bash build.sh 2>&1 | tee logs/build_matrix.log
 ```
 
-要求原有 CPU、GLOBAL_PLAN、ABI、BUILD PASS，并新增 `MATRIX_CPU_PASS`、4 项 Python matrix tools 测试通过。必须原地重编译 host/device 两个库；内部 Config 扩展了 raw stride，旧二进制不能混用。三个 CCU profile 分别独立注册，标记 `kernels=3`，其中 matrix profile 复用生产 builder，仅 `stages=1`；正式 Dispatch/Combine 仍各自一次 AIV＋一次 CCU 执行。
+要求 `SELF_COPY_PLAN_PASS`、`WATERFILL_PASS`、原有 CPU、GLOBAL_PLAN、ABI、BUILD PASS，以及 `MATRIX_CPU_PASS`、4 项 Python matrix tools 测试通过。必须原地重编译 host/device 两个库；内部 Config 扩展了 raw stride，旧二进制不能混用。三个 CCU profile 分别独立注册，标记 `kernels=3`，其中 matrix profile 复用生产 builder，仅 `stages=1`；正式 Dispatch/Combine 仍各自一次 AIV＋一次 CCU 执行。
 
 ## 2. 双卡短回归：零流量、非对称、自发自收、空发送 rank
 
@@ -40,6 +40,23 @@ timeout --kill-after=10s 180s torchrun --standalone --nproc_per_node=2 matrix_be
 每次只上传本 rank 的行计数；CCU 在计时区间内汇齐完整矩阵，不能改成 Host 上传全矩阵来规避协议。source-rank 顺序的接收区按完整字节校验，包含记录源/目的/序号、标签和非零尾部，不仅校验目的 rank。
 
 若超时，先用独立进程加 `HEP_DEBUG_WAIT_POLLS=100000` 重跑最短用例，保留两个 rank 的 `HEP_WAIT_TRACE`；随后可用 1000000 复核。matrix 的 AIV phase=DispatchExpand(1)，CCU 内部 phase=0，属预期。每次先等 counts gate，再等 payload gate；期望 epoch 连续 1/2、3/4……。失败后终止该测试进程，不 close/reuse 超时 handle，不继续 EP8/性能。
+
+### 2a. 本版必测：CCU 自拷贝分组边界与重叠
+
+第 2 步通过后，保持其他参数，把输入换成 `fixtures/matrix_self_copy.json`：
+
+```bash
+timeout --kill-after=10s 300s torchrun --standalone --nproc_per_node=2 matrix_bench.py \
+  --steps fixtures/matrix_self_copy.json --all-steps --dies 0,0 \
+  --dtype bf16 --width 256 --warmup 2 --iterations 3 \
+  --output logs/matrix_self_copy_smoke.json
+```
+
+六步覆盖 32KiB 切片前后、256KiB 分组前后、多组、纯自拷贝、混合远端流量、最后全零。要求全字节 oracle 通过，最终 sequence=288；注册新增 `self_copy=ccu_grouped self_overlap=1`。这两个标记表示构建方式，不能单独证明硬件执行重叠。
+
+可使用现场已验证的卡可见性配置选择物理卡 0/4、`--dies 0,1` 再跑一次；不能只改 die 参数。2GiB 以上的分块参数有 CPU 覆盖，但此短测试不覆盖实际超大自拷贝。
+
+若 timeout，按第 2 步抓 trace；新增 CCU step=19 表示进入本地分组拷贝，step=20 表示已返回，step=14 仍是等待远端写完成。保留具体 API/rank/die。不要通过删除对角线让正确性测试通过。
 
 ## 3. EP8 真实矩阵冒烟与复用
 
@@ -79,7 +96,25 @@ BF16 重复一次，使用不同输出文件。先完成代表步骤，再用 `-
 - JSON 保存全部 rank 的原始 samples、矩阵统计、plan/metrics/status，按每轮最慢 rank 汇总 P50，并逐 step 对比 ABBA 两次 direct 和 multipath 的均值。负收益保留。
 - 原始计数矩阵改变数据宽度不代表获得了另一份真实 Combine 矩阵，不将该测试称作完整 MoE 或模型时延。
 
-## 修复与证据边界
+### 4a. 本版性能比较与完整算子回归
+
+先完成第 1、2、2a、3 步，再执行第 4 步的 step0/40、BF16/MXFP8 ABBA；必须保留原始对角线、原始输入 SHA。先不要扩展到 87 步长时间性能测试。新 direct 与 multipath 都使用 CCU 自拷贝重叠，二者之差才是本版多路径净收益。
+
+- 单独比较新旧版本 direct，可评估自拷贝路径改动，但须同机同配置、相近空闲窗口重复；不能把该变化叫多路径收益。
+- 如果重做“去对角线”诊断，使用另一份文件和输出，明确标记消融；不能当真实矩阵结果。比例搜索改变了，不能继续要求本版 alternate 字节等于旧版。
+- 对 step0，默认容量=1000、background=0、只有 L1 候选时，CPU 回放 MXFP8 峰值 `4345216 -> 3309760`、BF16 `8376320 -> 6380352`，均 5 条分流、policy=2。它是约 23.83% 的模型下降，非硬件加速承诺。硬件 catalog 有 helper 时可能走通用策略，结果可不同。
+- 需要 profiler 区分计数、规划、XN 发布、本地拷贝、远端完成等待。CCU 图已按“远端发起→本地 grouped copy→远端完成等待”编排；只有硬件时间线才能验证重叠程度，二者仍共享部分 HBM/IO 资源。
+- 当前分支重编译后，继续执行 `FUSED_VALIDATION.md` 第 2、3、4、5 步，覆盖 BF16/BF16、MXFP8/BF16、计数复用开关、错误传播与100轮。**不要执行该文档第1步切回旧分支**。当前注册是3个 profile，完整 Dispatch/Combine 仍各启动1个 CCU profile＋1个AIV kernel。
+
+## 本版实现与证据边界
+
+`Plan()` 现在只规划，不复制本地 payload。AIV 向 XN 发布 self 段地址和分组参数；CCU 先发所有远端 direct/alternate 写，再使用旧 EP8 同样的 8×32KiB `LoopGroup` 执行本地 HBM→MS→HBM，最后等待远端完成。所有 payload，包括 self，都受全 rank 错误握手保护；Done 仅在本地和远端均完成后发布。每阶段增加7次 self 命令 XN 写入，peer XN 数量不变，Host 下发、计数和 gate 轮次不变。relay 中转仍不落 helper HBM，本地输出复制不属于 relay staging。
+
+共享 L1 快速规划采用容量归一化水位：每条 direct 保留不超过目标水位对应的字节，其余按64B向上对齐分流；同时检查共享 TX/RX 的剩余预算，包含跨机固定流量及背景。最多8轮二分＋一次最终可行计划重建。限定模型的目标区间误差不超过初始上界的1/256（整数分数向上取整），比例逐流动态确定。含 helper 的一般图继续使用有界贪心目标搜索，不声称全局最优。最终方案不劣于 direct 与固定半分模型基线；这不保证实际时延改善，实际 pgeid 容量仍未校准。
+
+开发侧只有 CPU 和 CANN9.2 编译环境，没有 NPU；CANN9.3 仍必须重新编译、注册和执行以上测试。CPU 覆盖 EP8/16/32/64/128 节点隔离、共享 TX/RX 与背景、缺失候选和 helper 回退、随机容量下与精确模型的差距、self 分组/尾部/大于2GiB参数；这些不能替代硬件执行。
+
+## 历史修复与证据边界
 
 5ff2ad2 的问题包括：缺失 metadata 实际交换、epoch 固定为0、状态未重置、recordBytes 被忽略、DEVICE payload 被当作 HOST memcpy、每轮关闭后继续复用 handle、未调用接收 oracle、仅保存 rank0 耗时，以及缺少 ACL 同步 ctypes 指针类型。已分别修复，删除了错误的“矩阵反推专家路由” benchmark 分支。
 

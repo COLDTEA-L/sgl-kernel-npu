@@ -1,6 +1,7 @@
 #include "api.h"
 #include "device.h"
 #include "channel_protocol.h"
+#include "self_copy_plan.h"
 #include <acl/acl.h>
 #include <hccl/hccl.h>
 #include <hccl/hccl_comm.h>
@@ -37,6 +38,8 @@ void Require(bool yes, const char* why) { if (!yes) throw std::runtime_error(why
 #define EMIT(x) do { auto result = (x); if (result != CcuResult::CCU_SUCCESS) return result; } while (0)
 #define API_BEGIN try {
 #define API_END } catch (const std::exception& e) { lastError=e.what(); return -1; } return 0;
+
+#include "ccu_self_copy.h"
 
 struct Peer { std::vector<ChannelHandle> channels; };
 struct KernelConfig {
@@ -94,6 +97,13 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
     std::vector<std::unique_ptr<Slot>> slots(c.world);
     for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
         slots[p]=std::make_unique<Slot>(k.variables,p,k.peers->at(p).channels.at(0));
+    CcuSelfCopy selfCopy;
+    ccu::Variable selfSource(k.variables,hep::PeerSlot(c.rank,hep::SourceAddress));
+    ccu::Variable selfReceive(k.variables,hep::PeerSlot(c.rank,hep::ReceiveAddress));
+    ccu::Variable selfChunks(k.variables,hep::SelfChunks);
+    std::array<ccu::Variable,4> selfGo={ccu::Variable(k.variables,hep::SelfGo0),
+        ccu::Variable(k.variables,hep::SelfGo1),ccu::Variable(k.variables,hep::SelfGo2),ccu::Variable(k.variables,hep::SelfGo3)};
+    ccu::LocalAddr selfSrc,selfDst;
     for(uint32_t phase=0;phase<k.stages;++phase) {
         const uint32_t readyNotify=hep::channel::Ready,metaNotify=hep::channel::Metadata,
             addressNotify=hep::channel::AddressAndError,payloadNotify=hep::channel::Payload;
@@ -168,6 +178,15 @@ CcuResult TransferBatch(CcuKernelArg opaque) {
                 }}
             }
         }
+        // Join local copy while the previously issued remote writes execute.
+        // Failure is agreed across all peers before ANY payload/local copy.
+        mark(phase,19);
+        CCU_IF(failed == 0) {
+            selfSrc.addr=selfSource;selfSrc.token=token;
+            selfDst.addr=selfReceive;selfDst.token=token;
+            EMIT(selfCopy.Emit(selfSrc,selfDst,selfChunks,selfGo));
+        }
+        mark(phase,20);
         for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
             auto& v=*slots[p];
             mark(phase,14,p);
@@ -563,7 +582,7 @@ struct Runtime {
             uint64_t address=0;CHECK(HcommCcuVariableGetAddr(variables,hep::XnCount+i,&address));
             Require(address==xnAddresses[i],"XN mapping changed during registration");
         }
-        std::printf("HEP_REGISTER_PASS rank=%u kernels=3 die=%u shared_mapping_stable=1 command_variables=%u notify_slots_used=%u address_error_mask=%u static_profiles=1 ordered_mmio=1\n",
+        std::printf("HEP_REGISTER_PASS rank=%u kernels=3 die=%u shared_mapping_stable=1 command_variables=%u notify_slots_used=%u address_error_mask=%u static_profiles=1 ordered_mmio=1 self_copy=ccu_grouped self_overlap=1\n",
             c.rank,die,variablesCount,hep::channel::SlotsUsed,unsigned(hep::channel::AddressAndErrorMask));
         std::printf("HEP_EXECUTION_PROFILE rank=%u mode=fused aiv_launches=1 ccu_launches=1 runtime_hccl_calls=0 planning_stages=1 configurable_aiv=1 count_reuse_available=1 node_global_target_planner=1\n",c.rank);
         std::fflush(stdout);

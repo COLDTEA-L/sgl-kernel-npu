@@ -1,6 +1,8 @@
 # 融合版上机验证：yuanwen_dsk / CANN 9.3.0
 
-按 1–8 顺序执行。**本轮不要求 FP32 NPU 回归**，目标是 MXFP8 Dispatch / BF16 Combine，并以 BF16/BF16 排查量化以外的问题。旧版 100 轮 PASS 不能替代新版验证。以下命令在有卡机器的 `yuanwen_dsk` 容器内运行。
+**matrix-comm-test-wip 的本轮优化请先按 MATRIX_VALIDATION.md 第1步拉取/编译，再执行本文件第2步及以后；不要切回本文件旧分支。该分支注册3个 profile，并新增 `self_copy=ccu_grouped self_overlap=1`，每次算子仍只启动1个。**
+
+独立使用主功能分支时按 1–8 顺序执行。**本轮不要求 FP32 NPU 回归**，目标是 MXFP8 Dispatch / BF16 Combine，并以 BF16/BF16 排查量化以外的问题。旧版 100 轮 PASS 不能替代新版验证。以下命令在有卡机器的 `yuanwen_dsk` 容器内运行。
 
 ## 1. 拉取、环境和编译
 

@@ -4,6 +4,7 @@
 #define HEP_GM __gm__
 #include "device.h"
 #include "parallel.h"
+#include "self_copy_plan.h"
 
 __aicore__ inline hep::Memory GetMemory(hep::Device d) {
     auto a = d.arena;
@@ -146,16 +147,24 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
     Metrics(d)->relayBytes[m.state->phase]=m.state->relayBytes-beforeBytes;
     Metrics(d)->relayFlows[m.state->phase]=m.state->relayFlows-beforeFlows;
     auto* addresses=reinterpret_cast<__gm__ uint64_t*>(d.arena+d.layout.xnMap);
-    for(uint32_t p=0;p<c.world;++p) if(p!=c.rank) {
+    for(uint32_t p=0;p<c.world;++p) {
         auto choice=hep::Read(m.choices+uint64_t(c.rank)*c.world+p);
         if(m.state->error) choice=hep::Choice{};
         const auto base=p*hep::PeerFields;
         WriteSlot(addresses[base+hep::SourceAddress],d.arena+d.layout.send+m.offsets[p]*hep::WireStride(c,m.state->phase));
         WriteSlot(addresses[base+hep::ReceiveAddress],d.arena+d.layout.recv+m.offsets[c.world+p]*hep::WireStride(c,m.state->phase));
-        WriteSlot(addresses[base+hep::DirectBytes],choice.directBytes);
-        WriteSlot(addresses[base+hep::RelayBytes],choice.relayBytes);
-        WriteSlot(addresses[base+hep::PathIndex],choice.path);
+        if(p!=c.rank) {
+            WriteSlot(addresses[base+hep::DirectBytes],choice.directBytes);
+            WriteSlot(addresses[base+hep::RelayBytes],choice.relayBytes);
+            WriteSlot(addresses[base+hep::PathIndex],choice.path);
+        }
     }
+    // Self is a contiguous source-rank segment; CCU copies it after issuing
+    // remote writes. No payload byte is copied by the planning AIV.
+    const auto selfBytes=m.state->error?0:m.matrix[uint64_t(c.rank)*hep::CountPitch(c)+c.rank]*hep::WireStride(c,m.state->phase);
+    const auto self=hep::SelfCopyPlan(selfBytes);
+    WriteSlot(d.xn[hep::SelfChunks],self.chunks);
+    for(uint32_t i=0;i<4;++i) WriteSlot(d.xn[hep::SelfGo0+i],self.go[i]);
     WriteSlot(d.xn[hep::ErrorStatus],m.state->error);
     // Always signal payload, including the metadata-free cached return.
     // This is its ONLY gate; FullCounts/ControlOnly have one earlier gate too.
