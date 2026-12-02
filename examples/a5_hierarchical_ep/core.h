@@ -42,6 +42,11 @@ struct Route { int32_t rank, expert; float weight; };
 struct Mapping { uint32_t source, token, slot, primary; int32_t expert; float weight; };
 struct Path { uint32_t valid, kind, helper, resource0, resource1; };
 struct Choice { uint64_t directBytes, relayBytes, path; };
+// Diagnostics can execute the full planner and discard only its routing
+// choice at publication. Preserve total bytes and the original candidate.
+HEP_FN Choice PayloadChoice(Choice candidate,bool forceDirect) {
+    return forceDirect?Choice{candidate.directBytes+candidate.relayBytes,0,0}:candidate;
+}
 struct State {
     uint64_t error, received, experts, packed, phase, relayBytes, relayFlows, sequence;
 };

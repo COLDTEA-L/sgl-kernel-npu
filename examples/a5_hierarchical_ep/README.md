@@ -142,3 +142,6 @@ Python 构造参数：`dispatch_aiv=1, combine_aiv=1, reuse_counts=True`。两�
 仅共享 L1 TX/RX 的拓扑新增8轮有界水位搜索，按流量、容量和背景动态决定每条流的 direct/alternate 比例；helper 一般图保留通用搜索。固定半分仍是候选基线，不硬编码所有流1:1。模型最优不等于物理性能最优。
 
 本轮按 [MATRIX_VALIDATION.md](MATRIX_VALIDATION.md) 第1、2、2a、3、4a步验证；完整 MoE 回归继续使用 FUSED_VALIDATION 对应步骤，保持当前分支。开发端无 NPU，编译和CPU测试不能替代上卡证明。
+
+
+Planner开销隔离：矩阵入口新增 `--planner-ablation`，按 direct / plan_only / multipath / multipath / plan_only / direct 测量。`plan_only` 完整运行AIV规划但发布全direct，保留候选指标并单独读回实际发布的命令。按 [MATRIX_VALIDATION.md 第4b步](MATRIX_VALIDATION.md#4b-planner-开销三组对照本轮重点) 获取 B−A、C−B、C−A；不要把端到端消融差值称为纯planner kernel耗时。新增API `hep_matrix_run_mode`，旧 `hep_matrix_run` 的0/1语义保持不变，需重编译两个库。

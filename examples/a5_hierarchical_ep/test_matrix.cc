@@ -27,7 +27,7 @@ int main() {
                     }
                     r.state.packed=row;
                 }
-                Exchange(ranks,iteration%2);
+                Exchange(ranks,iteration%2,iteration==7); // full planner, forced direct payload at epoch7
                 for(uint32_t d=0;d<world;++d) {
                     auto& dst=ranks[d];Check(!dst.state.error,"raw matrix capacity");
                     uint64_t pos=0;
@@ -38,7 +38,7 @@ int main() {
                 }
             }
         }
-        std::puts("MATRIX_CPU_PASS raw_width/counts/offsets/zero_rows/repeated_workloads (no CCU execution)");
+        std::puts("MATRIX_CPU_PASS raw_width/counts/offsets/zero_rows/repeated_workloads/plan_only (no CCU execution)");
         return 0;
     } catch(const std::exception& e) {std::fprintf(stderr,"MATRIX_CPU_FAIL %s\n",e.what());return 1;}
 }

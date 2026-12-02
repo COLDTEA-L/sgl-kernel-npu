@@ -54,7 +54,7 @@ python3 - "${output_dir}/libhierarchical_ep.so" <<'PY'
 import ctypes, sys
 library = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
 for name in ('hep_create', 'hep_dispatch', 'hep_create_v2', 'hep_dispatch_v2',
-             'hep_matrix_prepare', 'hep_matrix_run', 'hep_matrix_read',
+             'hep_matrix_prepare', 'hep_matrix_run', 'hep_matrix_run_mode', 'hep_matrix_read',
              'hep_record_bytes', 'hep_combine', 'hep_synchronize', 'hep_close',
              'hep_set_direct_only', 'hep_execution_metrics', 'hep_configure', 'hep_execution_metrics_v2', 'hep_execution_metrics_v3', 'hep_mailbox_probe'):
     getattr(library, name)

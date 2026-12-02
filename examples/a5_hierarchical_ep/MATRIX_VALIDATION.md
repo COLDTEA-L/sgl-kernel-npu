@@ -22,7 +22,7 @@ set -o pipefail
 bash build.sh 2>&1 | tee logs/build_matrix.log
 ```
 
-要求 `SELF_COPY_PLAN_PASS`、`WATERFILL_PASS`、原有 CPU、GLOBAL_PLAN、ABI、BUILD PASS，以及 `MATRIX_CPU_PASS`、4 项 Python matrix tools 测试通过。必须原地重编译 host/device 两个库；内部 Config 扩展了 raw stride，旧二进制不能混用。三个 CCU profile 分别独立注册，标记 `kernels=3`，其中 matrix profile 复用生产 builder，仅 `stages=1`；正式 Dispatch/Combine 仍各自一次 AIV＋一次 CCU 执行。
+要求 `SELF_COPY_PLAN_PASS`、`WATERFILL_PASS`、原有 CPU、GLOBAL_PLAN、ABI、BUILD PASS，以及 `MATRIX_CPU_PASS`、5 项 Python matrix tools 测试通过。必须原地重编译 host/device 两个库；内部 Config 扩展了 raw stride，旧二进制不能混用。三个 CCU profile 分别独立注册，标记 `kernels=3`，其中 matrix profile 复用生产 builder，仅 `stages=1`；正式 Dispatch/Combine 仍各自一次 AIV＋一次 CCU 执行。
 
 ## 2. 双卡短回归：零流量、非对称、自发自收、空发送 rank
 
@@ -35,7 +35,7 @@ timeout --kill-after=10s 180s torchrun --standalone --nproc_per_node=2 matrix_be
   --output logs/matrix_2rank_smoke.json
 ```
 
-同一个 handle 完成所有矩阵及四个 ABBA 轮次，每轮更换 payload 标签，计数/输出准备在计时外。每次调用 sequence 严格 +2；每轮都强制预检一次，因此总调用数为 `矩阵数 × 4 × (1 + warmup + iterations)`。上述命令最终 sequence=192。要求所有 `HEP_MATRIX_RUN_PASS` 及最终 `HEP_MATRIX_BENCH_DONE`。
+同一个 handle 完成所有矩阵及四个 ABBA 轮次，每轮更换 payload 标签，计数/输出准备在计时外。默认四轮ABBA；`--planner-ablation` 改为第4b步的六轮。每次调用 sequence 严格 +2；每轮都强制预检一次，因此默认总调用数为 `矩阵数 × 4 × (1 + warmup + iterations)`。上述命令最终 sequence=192。要求所有 `HEP_MATRIX_RUN_PASS` 及最终 `HEP_MATRIX_BENCH_DONE`。
 
 每次只上传本 rank 的行计数；CCU 在计时区间内汇齐完整矩阵，不能改成 Host 上传全矩阵来规避协议。source-rank 顺序的接收区按完整字节校验，包含记录源/目的/序号、标签和非零尾部，不仅校验目的 rank。
 
@@ -105,6 +105,60 @@ BF16 重复一次，使用不同输出文件。先完成代表步骤，再用 `-
 - 对 step0，默认容量=1000、background=0、只有 L1 候选时，CPU 回放 MXFP8 峰值 `4345216 -> 3309760`、BF16 `8376320 -> 6380352`，均 5 条分流、policy=2。它是约 23.83% 的模型下降，非硬件加速承诺。硬件 catalog 有 helper 时可能走通用策略，结果可不同。
 - 需要 profiler 区分计数、规划、XN 发布、本地拷贝、远端完成等待。CCU 图已按“远端发起→本地 grouped copy→远端完成等待”编排；只有硬件时间线才能验证重叠程度，二者仍共享部分 HBM/IO 资源。
 - 当前分支重编译后，继续执行 `FUSED_VALIDATION.md` 第 2、3、4、5 步，覆盖 BF16/BF16、MXFP8/BF16、计数复用开关、错误传播与100轮。**不要执行该文档第1步切回旧分支**。当前注册是3个 profile，完整 Dispatch/Combine 仍各启动1个 CCU profile＋1个AIV kernel。
+
+### 4b. Planner 开销三组对照（本轮重点）
+
+本版保留 `3d09358` 的 CCU 自拷贝重叠和动态水位比例，并新增 `--planner-ablation`。先按第1、2、2a、3步完成编译和正确性；本轮可直接做本节，不必先跑第4步的87步性能测试。CANN使用工作容器现有9.3.0，不降级。
+
+| 组别 / JSON policy | 资源规划 | 发布给 CCU 的 payload |
+|---|---|---|
+| A / `direct` | 跳过多路径搜索，保留必要计数/偏移计算 | 全 direct |
+| B / `plan_only` | 与 C 相同的完整 planner | 丢弃分流选择，保持总字节，全部 direct |
+| C / `multipath` | 完整 planner | 使用 planner 的 direct/alternate 分流 |
+
+三组都使用同样的计数交换、CCU 自拷贝、远端传输程序、XN字段数和两次gate；B不做第二次Plan或重建整个资源矩阵，仅在命令发布时覆盖分流选择。此模式仅用于矩阵诊断，不作为生产算子策略。
+
+**先做 B 模式双卡短回归：**
+
+```bash
+unset HEP_DEBUG_WAIT_POLLS
+timeout --kill-after=10s 300s torchrun --standalone --nproc_per_node=2 matrix_bench.py \
+  --steps fixtures/matrix_2rank.json --all-steps --dies 0,0 \
+  --dtype bf16 --width 256 --warmup 2 --iterations 3 --planner-ablation \
+  --output logs/matrix_planner_2rank_smoke.json
+```
+
+本模式按 A→B→C→C→B→A 六轮执行，每轮仍做一次预检；上述四步最终 sequence=288。每轮检查全字节结果，B 的 `plan_calls=1`、发布分流量为0；C与B的候选峰值、策略、分流字节/流数必须一致。全零矩阵中B也执行Plan，但可合法没有分流。通过后用第3步EP8短命令追加 `--planner-ablation`、另设输出文件，先验证step0/40（此时sequence=144）。
+
+**再做 EP8 性能对照：** 环境变量 `MATRIX_STEPS`、`DIE_MAP` 按第3步设置。输入用原始矩阵，保留对角线。卡空闲且没有Pod干扰时执行：
+
+```bash
+timeout --kill-after=15s 1800s torchrun --standalone --nproc_per_node=8 matrix_bench.py \
+  --steps "$MATRIX_STEPS" --step 0 --step 40 --dies "$DIE_MAP" \
+  --dtype mxfp8 --width 5120 --enable-l1 --warmup 10 --iterations 100 \
+  --planner-ablation --output logs/matrix_planner_mxfp8_r1.json
+```
+
+BF16重复一次，改 `--dtype bf16` 和输出名；两种dtype至少各重跑一次独立进程，输出后缀 `r2`，保留不同窗口结果，不合并成“确定收益”。如果要复核去对角线结果，使用明确命名的另一份消融文件，保持56个非对角元素不变，三组使用同一文件，不能与原始矩阵的组交叉相减。
+
+脚本在计时外汇总全部rank，先取每个样本最慢rank，再求每轮P50，再平均同策略两轮P50。JSON `comparisons` 自动给出：
+
+| 字段 | 公式 | 正值含义 |
+|---|---|---|
+| `planner_increment_us` | B−A | 在线规划及其伴随处理增加耗时 |
+| `routing_increment_us` | C−B | 采用分流后反而更慢；负值表示传输侧净改善 |
+| `net_increment_us` | C−A | 最终多路径劣化；负值表示最终净收益 |
+| `host_*_increment_us` | 同上，使用Host时间 | 包含提交与同步的对照 |
+
+它们是端到端消融差值，不是纯AIV指令时间。B−A包含规划的关键路径影响和少量发布选择开销；C−B包含路径变化、CCU额外操作和资源竞争。不能据此断言缓存、DDR或某条物理链路的根因；若差值接近波动，保留不确定结论，必要时再做device时间线。
+
+**候选计划与实际命令必须分开报告：**
+
+- `metrics_scope=planner_candidate`：B/C 的 metrics 含预测峰值、候选分流量；B可能 `plan_accepted=1`，并不代表实际分流。
+- `plan_scope=published_commands`：`plan` 从设备读回实际发布的选择，`alternate_bytes` 是其汇总。B必须为0；C与其候选分流量一致。
+- `planned_alternate_bytes` 与日志中的 `published_alternate_bytes` 分开保存；不能只看到B的候选relay指标就声称B走了多路径。
+
+返回实际SHA、输入SHA256、完整JSON、各step/dtype的A/B/C P50及三个差值、B/C候选一致性和B零发布分流检查结果。若注册/字节校验/同步失败，停在该步骤并保留API、rank、die、trace，不继续计性能。先完成这四个step×dtype组合，不需要扩展87步。
 
 ## 本版实现与证据边界
 

@@ -51,6 +51,7 @@ class HierarchicalEP:
         # Traffic-matrix communication test entry (no packing / no reduction).
         self.lib.hep_matrix_prepare.argtypes = [p, p, p, C.c_uint64, p, C.c_uint64, p]
         self.lib.hep_matrix_run.argtypes = [p, p, u]
+        self.lib.hep_matrix_run_mode.argtypes = [p, p, u]
         self.lib.hep_matrix_read.argtypes = [p, p, C.c_uint64]
         self.lib.hep_execution_metrics.argtypes = [p, p]
         self.lib.hep_execution_metrics_v2.argtypes = [p, p]

@@ -96,6 +96,16 @@ def summarize_runs(ranks):
     for step in dict.fromkeys(r['step'] for r in runs):
         d = statistics.mean(r['event_p50_us'] for r in runs if r['step']==step and r['policy']=='direct')
         m = statistics.mean(r['event_p50_us'] for r in runs if r['step']==step and r['policy']=='multipath')
-        comparisons.append(dict(step=step, direct_p50_us=d, multipath_p50_us=m,
-                                reduction_pct=100*(1-m/d) if d else None))
+        comparison = dict(step=step, direct_p50_us=d, multipath_p50_us=m,
+                          reduction_pct=100*(1-m/d) if d else None)
+        if any(r['step']==step and r['policy']=='plan_only' for r in runs):
+            b = statistics.mean(r['event_p50_us'] for r in runs if r['step']==step and r['policy']=='plan_only')
+            host = {p:statistics.mean(r['host_p50_us'] for r in runs if r['step']==step and r['policy']==p)
+                    for p in ('direct','plan_only','multipath')}
+            comparison.update(plan_only_p50_us=b, planner_increment_us=b-d,
+                routing_increment_us=m-b, net_increment_us=m-d,
+                host_planner_increment_us=host['plan_only']-host['direct'],
+                host_routing_increment_us=host['multipath']-host['plan_only'],
+                host_net_increment_us=host['multipath']-host['direct'])
+        comparisons.append(comparison)
     return runs, comparisons

@@ -141,8 +141,6 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
     hep::Plan(c,m,planning&&!d.directOnly,planning?&Metrics(d)->plan:nullptr);
     if(planning) {
         Metrics(d)->planCalls=d.directOnly?0:1;Metrics(d)->planPhase=m.state->phase;
-        hep::CopyBytes(reinterpret_cast<__gm__ uint8_t*>(d.arena+d.layout.lastChoices),
-            m.choices+uint64_t(c.rank)*c.world,c.world*sizeof(hep::Choice));
     }
     Metrics(d)->relayBytes[m.state->phase]=m.state->relayBytes-beforeBytes;
     Metrics(d)->relayFlows[m.state->phase]=m.state->relayFlows-beforeFlows;
@@ -150,6 +148,10 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
     for(uint32_t p=0;p<c.world;++p) {
         auto choice=hep::Read(m.choices+uint64_t(c.rank)*c.world+p);
         if(m.state->error) choice=hep::Choice{};
+        choice=hep::PayloadChoice(choice,d.forceDirectAfterPlan);
+        // Debug readback is the actual published command, while metrics retain
+        // the planner candidate. Same bookkeeping in A/B/C; no second Plan().
+        if(planning) hep::Store(reinterpret_cast<__gm__ hep::Choice*>(d.arena+d.layout.lastChoices)+p,choice);
         const auto base=p*hep::PeerFields;
         WriteSlot(addresses[base+hep::SourceAddress],d.arena+d.layout.send+m.offsets[p]*hep::WireStride(c,m.state->phase));
         WriteSlot(addresses[base+hep::ReceiveAddress],d.arena+d.layout.recv+m.offsets[c.world+p]*hep::WireStride(c,m.state->phase));

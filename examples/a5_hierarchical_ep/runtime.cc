@@ -811,16 +811,22 @@ extern "C" int hep_matrix_prepare(void* handle,void* stream,const uint32_t* rowC
     r.matrixMode=true;r.matrixPrepared=true;
     API_END
 }
-extern "C" int hep_matrix_run(void* handle,void* stream,uint32_t directOnly) {
+extern "C" int hep_matrix_run_mode(void* handle,void* stream,uint32_t mode) {
     API_BEGIN
-    Require(handle&&stream&&directOnly<=1,"invalid matrix-run argument");
+    Require(handle&&stream&&mode<=2,"invalid matrix-run mode");
     auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);r.Bind(stream);
     Require(r.matrixPrepared,"prepare a matrix workload before running");
     Require(r.sequence<=UINT64_MAX-2,"sequence exhausted; recreate runtime");
-    auto d=r.device;d.directOnly=directOnly;d.reuseCounts=0;
+    auto d=r.device;d.directOnly=mode==1;d.forceDirectAfterPlan=mode==2;d.reuseCounts=0;
     CHECK(HcommCcuKernelLaunch(r.thread,r.singleStageKernel,nullptr,0));
     hep_matrix_launch(stream,d,r.sequence);
     r.sequence+=2;
+    API_END
+}
+extern "C" int hep_matrix_run(void* handle,void* stream,uint32_t directOnly) {
+    API_BEGIN
+    Require(directOnly<=1,"invalid matrix-run direct flag");
+    return hep_matrix_run_mode(handle,stream,directOnly);
     API_END
 }
 extern "C" int hep_matrix_read(void* handle,void* output,uint64_t outputBytes) {

@@ -48,14 +48,15 @@ struct Rank {
             index.data(),mapping.data(),&state,choices.data(),loads.data(),paths.data(),capacities.data(),groups.data(),nodes.data()};
     }
 };
-void Exchange(std::vector<Rank>& ranks,bool multipath=true) {
+void Exchange(std::vector<Rank>& ranks,bool multipath=true,bool planOnly=false) {
     const uint32_t world=ranks.size();
     for(auto& r:ranks) for(uint32_t s=0;s<world;++s)
         std::copy(ranks[s].counts.begin(),ranks[s].counts.end(),r.matrix.begin()+s*hep::CountPitch(r.c));
     for(auto& r:ranks) hep::Plan(r.c,r.mem(),multipath&&hep::NeedsMultipath(r.state.phase));
     for(uint32_t s=0;s<world;++s) for(uint32_t d=0;d<world;++d) {
         auto& src=ranks[s];auto& dst=ranks[d];
-        const auto choice=src.choices[s*world+d];
+        const auto choice=hep::PayloadChoice(src.choices[s*world+d],planOnly);
+        if(planOnly) Check(choice.relayBytes==0&&choice.path==0,"plan-only must publish direct");
         if(!hep::NeedsMultipath(src.state.phase)) Check(choice.relayBytes==0,"direct stage must not select alternate");
         Check(choice.directBytes+choice.relayBytes==(src.state.error?0:src.counts[d]*hep::WireStride(src.c,src.state.phase)),"split coverage");
         Check(choice.directBytes%64==0&&choice.relayBytes%64==0,"split alignment");

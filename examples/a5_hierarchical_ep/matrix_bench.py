@@ -37,6 +37,7 @@ def main():
     p.add_argument('--max-paths', type=int, default=8)
     p.add_argument('--manifest')
     p.add_argument('--enable-l1', action='store_true')
+    p.add_argument('--planner-ablation', action='store_true', help='A/B/C/C/B/A: direct, plan-only, multipath; same transport and input')
     p.add_argument('--background-bytes', type=int, default=0)
     p.add_argument('--warmup', type=int, default=10)
     p.add_argument('--iterations', type=int, default=100)
@@ -87,13 +88,15 @@ def main():
         if rc: raise RuntimeError(f'ACL matrix benchmark rc={rc}')
     events = [ptr(), ptr()]
     for e in events: check(acl.aclrtCreateEventWithFlag(C.byref(e), 8))
+    policies = ('direct','plan_only','multipath','multipath','plan_only','direct') if args.planner_ablation else ('direct','multipath','multipath','direct')
+    modes = {'multipath':0, 'direct':1, 'plan_only':2}
     runs, sequence = [], 0
     for step in chosen:
         matrix, st = steps[step], stats[step]
         row = (C.c_uint32*world)(*matrix[rank*world:(rank+1)*world])
         background = (C.c_uint64*2)(args.background_bytes, args.background_bytes)
-        for round_id, policy in enumerate(('direct', 'multipath', 'multipath', 'direct')):
-            tag = step*4+round_id+1  # changes per ABBA run; stale data cannot pass
+        for round_id, policy in enumerate(policies):
+            tag = step*len(policies)+round_id+1  # changes per ABBA run; stale data cannot pass
             raw = build_payload(list(row), one, tag, rank)
             expected = expected_receive(matrix, world, rank, one, tag)
             host_result = (C.c_ubyte*max(1,len(expected)))()
@@ -110,7 +113,7 @@ def main():
                 assert C.string_at(host_result, len(expected))==expected, f'payload mismatch rank={rank} step={step} round={round_id}'
                 return state
             print('HEP_MATRIX_PROGRESS', json.dumps(dict(rank=rank, step=step, round=round_id, policy=policy, stage='validation_enter')), flush=True)
-            ep._check(ep.lib.hep_matrix_run(ep.handle, stream, int(policy=='direct')))
+            ep._check(ep.lib.hep_matrix_run_mode(ep.handle, stream, modes[policy]))
             sequence += 2
             verify()  # mandatory preflight, even warmup=0
             samples = []
@@ -118,7 +121,7 @@ def main():
             for it in range(args.warmup+args.iterations):
                 started = time.perf_counter_ns()
                 check(acl.aclrtRecordEvent(events[0], stream))
-                ep._check(ep.lib.hep_matrix_run(ep.handle, stream, int(policy=='direct')))
+                ep._check(ep.lib.hep_matrix_run_mode(ep.handle, stream, modes[policy]))
                 sequence += 2
                 check(acl.aclrtRecordEvent(events[1], stream))
                 # Uses production timeout snapshots when HEP_DEBUG_WAIT_POLLS is set.
@@ -131,18 +134,29 @@ def main():
             state = verify()
             metrics, plan = ep.execution_metrics(), ep.debug_plan()
             assert metrics['count_rounds']==metrics['metadata_rounds']==metrics['payload_rounds']==1, metrics
-            assert metrics['plan_calls']==int(policy=='multipath'), metrics
+            assert metrics['plan_calls']==int(policy!='direct'), metrics
             plans = [None]*world
             dist.all_gather_object(plans, metrics)
             check_node_plans(plans)
             assert sum(x['direct_bytes']+x['alternate_bytes'] for x in plan)==len(raw)
-            if policy=='direct': assert sum(x['alternate_bytes'] for x in plan)==0
+            if policy in ('direct','plan_only'): assert sum(x['alternate_bytes'] for x in plan)==0
+            if policy!='plan_only': assert sum(x['alternate_bytes'] for x in plan)==sum(metrics['relay_bytes'])
+            # Metrics always describe the evaluated candidate; debug plan is
+            # read back from device and describes the XN commands published.
+            if policy!='direct':
+                signature=tuple(metrics[k] for k in ('model_peak_before','model_peak_after','half_split_peak','selected_policy','node_alternate_flows'))+(tuple(metrics['relay_bytes']),tuple(metrics['relay_flows']))
+                if round_id==1: candidate_signature=signature
+                else: assert signature==candidate_signature, 'B/C candidate changed on identical counts/topology/budget'
             runs.append(dict(step=step, round=round_id, policy=policy, samples=samples, stats=st,
                 metrics=metrics, plan=plan, state=state, validation='full_bytes_pass',
+                metrics_scope='planner_candidate', plan_scope='published_commands',
+                planned_alternate_bytes=sum(metrics['relay_bytes']),
+                payload_policy='direct' if policy=='plan_only' else policy,
                 direct_bytes=sum(x['direct_bytes'] for x in plan),
                 alternate_bytes=sum(x['alternate_bytes'] for x in plan)))
             print('HEP_MATRIX_RUN_PASS', json.dumps(dict(rank=rank, step=step, round=round_id, policy=policy,
-                sequence=sequence, received=state['received'], plan=metrics)), flush=True)
+                sequence=sequence, received=state['received'], plan=metrics,
+                planned_alternate_bytes=sum(metrics['relay_bytes']), published_alternate_bytes=sum(x['alternate_bytes'] for x in plan))), flush=True)
             dist.barrier()
     gathered = [None]*world
     dist.all_gather_object(gathered, runs)

@@ -52,5 +52,29 @@ class MatrixTools(unittest.TestCase):
         _,comparisons=summarize_runs(ranks)
         self.assertAlmostEqual(comparisons[0]['reduction_pct'],20)
 
+    def test_planner_ablation_deltas(self):
+        policies=('direct','plan_only','multipath','multipath','plan_only','direct')
+        ranks=[]
+        for rank in range(2):
+            runs=[]
+            for i,policy in enumerate(policies):
+                # Planner costs 30us; routing saves 10us; net regression 20us.
+                latency={'direct':100, 'plan_only':130, 'multipath':120}[policy] if rank else 1
+                runs.append(dict(step=40,round=i,policy=policy,
+                    samples=[[latency,latency+2]]*3,alternate_bytes=7 if policy=='multipath' else 0))
+            ranks.append(runs)
+        aggregate,comparisons=summarize_runs(ranks)
+        c=comparisons[0]
+        self.assertEqual(c['planner_increment_us'],30)
+        self.assertEqual(c['routing_increment_us'],-10)
+        self.assertEqual(c['net_increment_us'],20)
+        self.assertEqual(c['host_planner_increment_us'],30)
+        self.assertEqual(c['host_routing_increment_us'],-10)
+        self.assertEqual(c['host_net_increment_us'],20)
+        self.assertAlmostEqual(c['reduction_pct'],-20)
+        self.assertEqual([r['alternate_bytes'] for r in aggregate],[0,0,14,14,0,0])
+        ranks[1][2]['policy']='plan_only'
+        with self.assertRaises(ValueError): summarize_runs(ranks)
+
 if __name__=='__main__':
     unittest.main()

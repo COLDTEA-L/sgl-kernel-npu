@@ -12,6 +12,7 @@ struct Device {
     uint64_t arena, xn[XnCount], gate;
     uint64_t traceXn[2]{}, debugWaitPolls=0;
     uint32_t directOnly = 0;
+    uint32_t forceDirectAfterPlan = 0; // matrix diagnostic only
     uint32_t dispatchCores = 1, combineCores = 1, reuseCounts = 1;
 };
 struct WaitTrace {

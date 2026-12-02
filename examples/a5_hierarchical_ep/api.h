@@ -42,6 +42,10 @@ int hep_matrix_prepare(void* handle, void* stream, const uint32_t* rowCounts,
     const uint64_t* background);
 // Async run: 1 AIV + 1 CCU, one FullCounts exchange + one payload, sequence +2.
 int hep_matrix_run(void* handle, void* stream, uint32_t directOnly);
+// Additive diagnostic API: 0=multipath, 1=direct, 2=plan_only (plan then
+// publish all-direct). mode2 metrics describe the candidate; debug_plan gives
+// the actual published commands. All modes retain identical gates/XN fields.
+int hep_matrix_run_mode(void* handle, void* stream, uint32_t mode);
 // After synchronize, copy exactly received_records * recordBytes to HOST output.
 int hep_matrix_read(void* handle, void* hostOutput, uint64_t outputBytes);
 // Set before first Dispatch. Same execution engine, force all payloads direct.
