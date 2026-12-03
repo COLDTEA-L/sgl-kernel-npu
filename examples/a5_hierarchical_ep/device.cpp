@@ -114,8 +114,16 @@ __aicore__ inline __gm__ uint64_t* CountCache(hep::Device d,uint32_t phase) {
 }
 // Only core 0 runs the control/planner path. Other resident cores join Barrier.
 // Combine reuses transposed Dispatch counts, with fresh budget/error control.
+__aicore__ inline void ExchangeMark(hep::Device d,uint32_t phase,uint32_t boundary) {
+    if(!d.profileStages) return;
+    auto* t=reinterpret_cast<__gm__ hep::StageTiming*>(d.arena+d.layout.stageTiming);
+    // Spare words of the existing per-core ABI, written only by core 0.
+    // Seven boundaries per logical phase, all raw SYS_CNT ticks.
+    t->value[phase>=hep::CombinePrimary][0][18+(phase%2)*7+boundary]=HepPlanClock();
+}
 __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchEpoch) {
     auto m=GetMemory(d);const auto c=d.config;
+    ExchangeMark(d,m.state->phase,0);
     const bool combine=m.state->phase>=hep::CombinePrimary;
     const bool reuse=combine&&d.reuseCounts;
     const uint64_t mode=hep::TransportCommand(reuse,uint32_t(m.state->phase)%2);
@@ -132,6 +140,7 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
         control[3]=*CacheEpoch(d);
         hep::CopyBytes(reinterpret_cast<__gm__ uint64_t*>(d.arena+d.layout.controlMatrix)+c.rank*8,control,64);
     }
+    ExchangeMark(d,m.state->phase,1);
     if(mode!=hep::PayloadOnly) {
         WriteSlot(d.xn[hep::CommandMode],mode);
         Signal(d,++epoch);
@@ -152,6 +161,7 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
             }
         }
     }
+    ExchangeMark(d,m.state->phase,2);
     const bool planning=hep::NeedsMultipath(m.state->phase);
     hep::PlanTiming planTiming{};
     auto* trace=planning&&d.profilePlan?&planTiming:nullptr;
@@ -168,6 +178,7 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
     hep::PlanConfigured(c,m,planning&&!d.directOnly,
         reinterpret_cast<__gm__ const hep::FastTopology*>(d.arena+d.layout.fastTopology),
         plannerWork,planning?&Metrics(d)->plan:nullptr,trace);
+    ExchangeMark(d,m.state->phase,3);
     if(planning) {
         Metrics(d)->planCalls=d.directOnly?0:1;Metrics(d)->planPhase=m.state->phase;
     }
@@ -201,8 +212,10 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
     // This is its ONLY gate; FullCounts/ControlOnly have one earlier gate too.
     WriteSlot(d.xn[hep::CommandMode],hep::PayloadOnly);
     Signal(d,++epoch);
+    ExchangeMark(d,m.state->phase,4);
     if(trace) trace->published=HepPlanClock();
     if(!Await(d,epoch)) return false;
+    ExchangeMark(d,m.state->phase,5);
     if(trace) {
         trace->payloadDone=HepPlanClock();
         hep::Store(reinterpret_cast<__gm__ hep::PlanTiming*>(d.arena+d.layout.planTiming),planTiming);
@@ -210,6 +223,7 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
     const auto error=*reinterpret_cast<volatile __gm__ uint64_t*>(d.xn[hep::ErrorStatus]);
     m.state->error=hep::Max(m.state->error,error);
     ++Metrics(d)->payloadRounds;
+    ExchangeMark(d,m.state->phase,6);
     return true;
 }
 #if HEP_VECTOR_PAYLOAD

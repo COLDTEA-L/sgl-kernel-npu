@@ -62,6 +62,19 @@ template<typename T> HEP_FN void Store(HEP_GM T* destination, const T& value) {
     auto* src = reinterpret_cast<const uint8_t*>(&value);
     for (uint32_t i=0; i<sizeof(T); ++i) dst[i]=src[i];
 }
+// Wire headers/routes and mapping arrays are 4-byte aligned (64-byte wire
+// strides, 16-byte header, 12-byte routes, 24-byte mappings). Read their native
+// fields rather than issuing the generic byte-wise GM loop. Writers still use
+// the explicit metadata publication/cache protocol; this changes no layout.
+HEP_FN Header Read(HEP_GM const Header* p) {
+    return {p->source,p->token,p->primary,p->reserved};
+}
+HEP_FN Route Read(HEP_GM const Route* p) {
+    return {p->rank,p->expert,p->weight};
+}
+HEP_FN Mapping Read(HEP_GM const Mapping* p) {
+    return {p->source,p->token,p->slot,p->primary,p->expert,p->weight};
+}
 // Planner records are naturally aligned. Avoid the generic byte-wise HBM
 // accesses in the scalar control path (20/24 byte operations per record).
 HEP_FN Path Read(HEP_GM const Path* p) {

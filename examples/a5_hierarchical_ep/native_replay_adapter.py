@@ -6,19 +6,52 @@ prefill padding and its active mask are included in the measured dispatch call.
 """
 
 
-def make_native(native, group, capacity, world, rank):
+class NativeStageHooks:
+    """Diagnostic-only boundary hooks; upstream methods and buffers unchanged."""
+    def _dispatch_preprocess(self,*args,**kwargs):
+        self.replay_stage_trace.mark('dispatch_enter')
+        result=super()._dispatch_preprocess(*args,**kwargs)
+        self.replay_stage_trace.mark('dispatch_prepared')
+        return result
+
+    def _dispatch_postprocess(self,*args,**kwargs):
+        self.replay_stage_trace.mark('dispatch_post_begin')
+        result=super()._dispatch_postprocess(*args,**kwargs)
+        self.replay_stage_trace.mark('dispatch_done')
+        return result
+
+    def _combine_preprocess(self,*args,**kwargs):
+        self.replay_stage_trace.mark('combine_enter')
+        result=super()._combine_preprocess(*args,**kwargs)
+        self.replay_stage_trace.mark('combine_prepared')
+        return result
+
+    def _combine_postprocess(self,*args,**kwargs):
+        self.replay_stage_trace.mark('combine_post_begin')
+        result=super()._combine_postprocess(*args,**kwargs)
+        self.replay_stage_trace.mark('combine_done')
+        return result
+
+
+def make_native(native, group, capacity, world, rank,stage_trace=None):
     import torch
     import torch.distributed as dist
     from vllm_ascend.ascend_config import get_ascend_config
     from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
-    class BoundAllToAll(native.TokenDispatcherWithAll2AllV):
+    class GroupAllToAll(native.TokenDispatcherWithAll2AllV):
         @property
         def ep_group(self):return group
         @property
         def ep_rank(self):return rank
         @property
         def ep_size(self):return world
+
+    if stage_trace is None:
+        BoundAllToAll=GroupAllToAll  # performance path has no diagnostic hooks
+    else:
+        class BoundAllToAll(NativeStageHooks,GroupAllToAll):
+            replay_stage_trace=stage_trace
 
     class BoundMC2(native.TokenDispatcherWithMC2):
         def __init__(self):

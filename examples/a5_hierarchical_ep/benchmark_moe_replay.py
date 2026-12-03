@@ -213,7 +213,13 @@ def main():
         dtype=torch.float8_e4m3fn if args.dtype=='mxfp8' else torch.bfloat16
         quant=MoEQuantParams(quant_type=getattr(QuantType,args.native_quant_type),mxfp=MoEMxfpParams(act_quant_type=dtype,use_bf16=True)) if args.dtype=='mxfp8' else MoEQuantParams()
         hccl=dist.new_group(backend='hccl')
-        all_class,mc_class=make_native(native,hccl,args.mc2_capacity,world,rank)
+        native_trace=None
+        if args.diagnose_stages:
+            if any(row['native']!='ALLTOALL' for row in pending):
+                raise RuntimeError('native stage boundary diagnostic supports ALLTOALL only; use uninstrumented replay for MC2')
+            from moe_stage_timing import NativeBridgeTrace
+            native_trace=NativeBridgeTrace(torch.npu.current_stream())
+        all_class,mc_class=make_native(native,hccl,args.mc2_capacity,world,rank,native_trace)
         dispatchers={method:(all_class(top_k=6,num_experts=384,num_local_experts=384//world) if method=='ALLTOALL' else mc_class())
                      for method in sorted({row['native'] for row in pending})}
         ep=HierarchicalEP(token_bound,args.width,6,groups=[r//8 for r in range(world)],nodes=[r//8 for r in range(world)],
@@ -317,10 +323,12 @@ def main():
                     if iteration>=args.warmup:samples.append([events[0].elapsed_time(events[1])*1000,
                         events[1].elapsed_time(events[2])*1000,events[0].elapsed_time(events[2])*1000,wall])
                     if args.diagnose_stages:
-                        if backend!='native' and iteration>=args.warmup:
-                            # Both operation buffers survive until the next pair.
-                            # Read after completion, before validation launches.
-                            stage_samples.append(dict(device=ep.stage_timing(),bridge=hep.trace.snapshot()))
+                        if iteration>=args.warmup:
+                            if backend=='native':stage_samples.append(dict(native_bridge=native_trace.snapshot()))
+                            else:
+                                # Both operation buffers survive until the next pair.
+                                # Read after completion, before validation launches.
+                                stage_samples.append(dict(device=ep.stage_timing(),bridge=hep.trace.snapshot()))
                         dist.barrier()  # diagnostic reads must not skew peer arrival next iteration
                     if iteration!=args.warmup+args.iterations-1:del result,output
                 measured_loop_seconds+=time.perf_counter()-loop_start
