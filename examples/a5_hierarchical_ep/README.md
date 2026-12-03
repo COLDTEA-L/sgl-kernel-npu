@@ -155,3 +155,5 @@ Planner开销隔离：矩阵入口新增 `--planner-ablation`，按 direct / pla
 生产 AllToAllV 基线和 HEP direct/multipath 的共同计时边界见 [VLLM_BASELINE_VALIDATION.md](VLLM_BASELINE_VALIDATION.md)。新增脚本直接调用安装的 vLLM Ascend token dispatcher；HEP 对照包含量化、专家排序和逆排序，不与旧预量化 C API benchmark 混算收益。
 
 完整 Dispatch + Combine 的 f3long 真实 token 路由回放（非通信微基准）：见 [REAL_MOE_VALIDATION.md](REAL_MOE_VALIDATION.md)，第 1 步编译/审计，第 2 步 EP8 冒烟，第 3 步全量性能，第 4 步汇总。
+
+当前推荐：真实 f3long 的原生 vLLM Ascend 自动基线 / HEP direct / HEP multipath 对比，见 [MOE_NATIVE_REPLAY_VALIDATION.md](MOE_NATIVE_REPLAY_VALIDATION.md)。每个 dtype 单次 torchrun，跨调用复用 CCU 注册，匹配量化与专家布局边界。

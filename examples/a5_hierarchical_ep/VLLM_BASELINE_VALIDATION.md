@@ -1,5 +1,7 @@
 # vLLM Ascend AllToAllV baseline alongside HEP direct/multipath
 
+> 新的真实路由、自动选择原生基线及持久化上下文测试，请执行 [MOE_NATIVE_REPLAY_VALIDATION.md](MOE_NATIVE_REPLAY_VALIDATION.md) 第 1–4 步。本页保留为旧版隔离/强制基线诊断，不再作为本次全量测试入口。
+
 Use branch `feature/aiv-payload-pipeline`. This adds a **separate** matched-boundary
 benchmark; it does not replace `benchmark_fused.py` or the real-matrix benchmark.
 The reviewed native ABI is the dataclass-based `TokenDispatcherWithAll2AllV` in

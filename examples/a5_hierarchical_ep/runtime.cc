@@ -1068,3 +1068,24 @@ extern "C" int hep_set_local_tokens(void* handle,uint32_t tokens) {
     std::fflush(stdout);
     API_END
 }
+
+// Rebind per-call local shape and policy only at a completed MoE pair boundary.
+// The registered CCU graph, addresses, common token bound and sequence survive.
+extern "C" int hep_prepare_iteration(void* handle,uint32_t tokens,uint32_t directOnly) {
+    API_BEGIN
+    Require(handle&&directOnly<=1,"invalid iteration arguments");
+    auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);
+    Require(!r.dispatched&&!r.matrixMode&&!r.probeOnly,"prepare iteration requires a completed MoE pair");
+    Require(tokens<=r.device.config.tokens,"local tokens exceed registered bound");
+    if(r.callerStream) r.Sync(r.callerStream);
+    r.Sync(r.routeStream);
+    if(r.sequence) {
+        hep::State state{};
+        CHECK(aclrtMemcpy(&state,sizeof(state),r.Pointer(r.device.layout.state),sizeof(state),ACL_MEMCPY_DEVICE_TO_HOST));
+        Require(!state.error,"cannot reuse failed MoE runtime");
+    }
+    r.device.localTokens=tokens;r.device.directOnly=directOnly;
+    // DispatchKernel clears its state and count-cache epoch before rebuilding
+    // both count matrices. Do not reset XN/CKE or reuse a previous call's plan.
+    API_END
+}

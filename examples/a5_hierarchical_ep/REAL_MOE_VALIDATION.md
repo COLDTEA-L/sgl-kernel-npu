@@ -1,5 +1,7 @@
 # f3long 真实路由：完整 Dispatch + Combine 性能
 
+> 新的真实路由、自动选择原生基线及持久化上下文测试，请执行 [MOE_NATIVE_REPLAY_VALIDATION.md](MOE_NATIVE_REPLAY_VALIDATION.md) 第 1–4 步。本页保留为旧版隔离/强制基线诊断，不再作为本次全量测试入口。
+
 分支 `feature/aiv-payload-pipeline`。本流程调用 **`hep_dispatch_v2` + `hep_combine`**，
 不是 `matrix_bench.py` / `hep_matrix_run`。比较同一向量化实现的 direct 与 multipath，
 保留 CCU 通信、IO-die 转发、AIV planner、打包、节点去重、fanout、专家输入复制和加权归并。

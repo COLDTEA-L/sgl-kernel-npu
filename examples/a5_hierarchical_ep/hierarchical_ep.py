@@ -63,6 +63,7 @@ class HierarchicalEP:
         self.lib.hep_plan_timing.argtypes = [p, p]
         self.lib.hep_configure.argtypes = [p, u, u, u]
         self.lib.hep_set_local_tokens.argtypes = [p, u]
+        self.lib.hep_prepare_iteration.argtypes = [p, u, u]
         dies = normalize_dies(dies, self.world)
         if any(len(v) != self.world for v in (groups, nodes, dies)):
             raise ValueError("topology arrays must have WORLD_SIZE entries")
@@ -84,6 +85,20 @@ class HierarchicalEP:
         self._check(self.lib.hep_set_direct_only(self.handle, int(direct_only)))
         self._check(self.lib.hep_configure(self.handle, dispatch_aiv, combine_aiv, int(reuse_counts)))
         self._check(self.lib.hep_set_local_tokens(self.handle, self.tokens))
+
+    def prepare_iteration(self, tokens, *, direct_only=False):
+        """Reuse a registered context after Combine; never between Dispatch/Combine.
+
+        Synchronization belongs to the call boundary, outside timed kernels.
+        Common allocation bounds stay fixed; no token padding is transmitted.
+        """
+        if self.active:
+            raise RuntimeError("combine must consume the previous dispatch")
+        if not isinstance(tokens, int) or not 0 <= tokens <= self.token_bound:
+            raise ValueError("actual tokens exceed the registered bound")
+        self._check(self.lib.hep_prepare_iteration(self.handle, tokens, int(direct_only)))
+        self.tokens = tokens
+        self.pending.clear()
 
     def mailbox_probe(self, rounds=64):
         status = (C.c_uint64*8)()

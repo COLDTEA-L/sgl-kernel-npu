@@ -1,0 +1,153 @@
+# 真实路由的原生 vLLM Ascend / HEP 算子级对比
+
+使用 `feature/aiv-payload-pipeline`，入口 **`benchmark_moe_replay.py`**。
+本流程替代此次任务中的 `real_moe_suite.py` 和旧合成 `benchmark_moe_baselines.py`：
+一个 dtype 启动一次 torchrun；每个 rank 只创建一个 HEP runtime、注册三个 CCU profile，
+在全部真实调用间复用通信上下文、arena 和 HEP 原始收发缓冲区。native HCCL group 和 dispatcher 也复用。
+不是纯通信微基准，也不把未经统计的初始化墙钟当成单次算子时间。
+
+## 对等语义与自动选择
+
+固定边界：**BF16 hidden + 真实 top-k + 同一组合成权重 → 按专家排列的 payload/scales/counts → 按原 token 顺序的加权 BF16 输出**。
+原生分支调用实验机已安装 vLLM Ascend 的 `token_dispatch` / `token_combine`，不替换为手写 AllToAll。
+HEP 分支计入达到相同接口所需的量化、专家排序、逆排序和 host/C API 桥接同步。
+统计、pack、fanout、传输、专家复制、归并均在各自实现中完整执行。
+
+- **计入**：上述操作的调用链，MXFP8 输入量化，必要的 counts/metadata 通信；MC2 的 uniform prefill padding/有效 mask（若被选择）。
+- **不计入**：router/top-k 生成、专家 GEMM、模型其他层、初始化、输入构造、正确性 oracle。
+- 原生专家处理次序可与 HEP 不同，输出必须同属相同专家并保留全部记录；Combine 接收相应排列的专家结果。
+- 激活、权重、专家结果是合成数据；f3long 的 token 数、六个专家选择及源位置是真实数据。
+  所有真实 rank，包括零 token rank，都参与。有效路由不做截断或补齐。
+- 默认 MXFP8 profile 是 **`W4A8MXFP`**，对应已审阅源码的
+  `AscendW4A8MXFPDSDynamicFusedMoEMethod`（DS original W4A8 MXFP）。只比较分发/归并，不加载 FP4 权重或测 GEMM。
+  BF16 是精度对照 profile，不能称作量化模型的默认路径。
+- 保留 `--native-quant-type W8A8MXFP` 显式对照，但不能混合精度口径：原生 MC2 对此类型默认 Combine `comm_quant_mode=4`，
+  与 HEP BF16 通信不同，脚本报 `NATIVE_PRECISION_NOT_COMPARABLE`，不偷偷关闭原生量化或强制 AllToAllV。
+  已审阅的 W4A8MXFP MC2 Combine 为 mode=0；运行时仍检查真实 kwargs。
+
+自动选择使用安装源码中的 A5 `_select_capacity_and_world_size_moe_comm_method`，并与 CPU 源码审计结果核对。
+实验配置明确为 **TP=1、PP=1、EP=world、无 LoRA、无 EPLB、非 fused MC2、eager**。
+按各 rank **最大实际 token 数**选择，不能用矩阵行和（专家记录数）、总 token 或字节数判断。
+
+已审阅版本 `56debc194` 的 TP1 MC2 上限为 512。
+这份 EP8 数据的最大 rank token 数范围是 **923～3151，259/259 次都会选择 AllToAllV**，
+因此无需猜测实际 MC2 capacity：无论它在上限内取什么值，这份输入都超过它。
+若其他输入/EP 扩展出现 `max_tokens <= limit`，必须提供实际模型运行时的 `--mc2-capacity`；脚本拒绝猜测。
+MC2 分支复用原生 dispatcher 方法，显式绑定 communicator/capacity，按 uniform prefill 用 mask 屏蔽 padding 并恢复真实输出长度。
+硬件策略不符、启用 FUSED_MC2（含 GEMM）或源码接口变化时拒绝冒充同语义对比。
+本结果不代表任意部署配置下的自动选择；实际部署的 TP/PP、fused、量化 profile 不同时需要另行匹配。
+
+## 1. 更新、编译、原生源码和路由审计
+
+先保留本地修改，在干净分支上更新：
+
+```bash
+git fetch origin +refs/heads/feature/aiv-payload-pipeline:refs/remotes/origin/feature/aiv-payload-pipeline
+git switch feature/aiv-payload-pipeline
+git merge --ff-only origin/feature/aiv-payload-pipeline
+git rev-parse HEAD
+cd examples/a5_hierarchical_ep
+set -euo pipefail
+source /usr/local/Ascend/cann/set_env.sh
+mkdir -p logs/moe_native_replay
+BUILD_DIR="$PWD/build_vector" HEP_PAYLOAD_IMPL=vector bash build.sh 2>&1 | tee logs/moe_native_replay/build.log
+VLLM_ASCEND_ROOT=$(python3 -c 'import importlib.util,pathlib; print(pathlib.Path(importlib.util.find_spec("vllm_ascend").origin).resolve().parent.parent)')
+python3 audit_moe_replay.py --vllm-root "$VLLM_ASCEND_ROOT" --output logs/moe_native_replay/selection_audit.json
+python3 test_native_selector_source.py "$VLLM_ASCEND_ROOT"
+python3 real_moe_routes.py
+```
+
+使用 yuanwen_dsk **CANN 9.3.0**，不降级、不混头文件。
+需 `BUILD PASS`、`RAGGED_MOE_CPU_PASS`、`MOE_REPLAY_SELECTION_PASS`（`ALLTOALL:259`）、
+`NATIVE_SELECTOR_SOURCE_PASS`、`REAL_MOE_ROUTES_PASS matrix_checks=777`。
+数据归档已在仓库，不寻找外部路径。源码/CPU 检查不代表 NPU 执行通过。
+如果实验机不是审阅的 dataclass dispatcher ABI，保留路径、版本和 traceback，不用 mock 代替原生实现。
+
+## 2. EP8 冒烟：同进程跨调用、跨策略复用
+
+保持已验证的 HCCL NIC/IP，8 卡空闲；不要带 helper manifest，使用纯 L1 快速 planner。
+此测试依赖已通过的向量化 HEP 正确性；新的 oracle 还会分别检查原生/HEP 的字节、scale、专家记录与加权输出。
+
+```bash
+export HCCL_OP_EXPANSION_MODE=CCU_SCHED
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+unset HEP_REFERENCE_PLANNER HEP_COMPACT64_PLANNER HEP_PROFILE_PLAN HEP_DEBUG_WAIT_POLLS HEP_DEBUG_CCU_BUILD
+for dtype in bf16 mxfp8; do
+  torchrun --standalone --nproc_per_node=8 benchmark_moe_replay.py \
+    --steps 0 243 2 --dtype "$dtype" --native-quant-type W4A8MXFP \
+    --dies 0,0,0,0,1,1,1,1 --width 5120 --dispatch-aiv 4 --combine-aiv 4 \
+    --library "$PWD/build_vector/libhierarchical_ep.so" --warmup 2 --iterations 3 \
+    --output-dir "logs/moe_native_replay/smoke_${dtype}"
+done
+```
+
+顺序刻意为 **含空 rank 的小调用 → 满负载 → 再回小调用**，检验形状、计数缓存和上下文复用。
+每个调用按 `native / direct / multipath / multipath / direct / native` 六轮运行，
+对称顺序同时覆盖原生基线和 direct/multipath；不再为每轮重新注册。
+
+检查：
+
+- 每个 dtype 只有一次 `MOE_REPLAY_INITIALIZED`，`contexts_per_rank=1`；每 rank 一次 `HEP_CREATE_PASS`，三个 CCU profiles。
+- 每 rank 每调用 6 条 `MOE_REPLAY_ROUND_PASS`；三个调用都通过，最后 `MOE_REPLAY_SUITE_PASS`。
+- HEP sequence 跨调用单调递增：本命令每调用 `4 × (2+2+3) × 7 = 196`，结束依次 **196、392、588**。
+  native 轮不推进 HEP sequence。不能在换输入时归零或复用旧计数。
+- `selection.json` 每个调用选择 ALLTOALL；`HEP_PAYLOAD_PROFILE impl=vector`；保留 planner profile 和核数。
+- 输出 `summary.json` 为 COMPLETE、3 个调用；实际 token 数保留为 `[0,0,0,0,0,927,926,0]` 等，不补假 token。
+- 各实现第一次/最后一次 dispatch 与 combine 都在计时外通过独立 oracle。
+  每轮额外一对依赖源 token 和专家 ID 的非平凡正负输出数值检查，采样 33 列并报告误差；
+  使用 BF16 部分和舍入界 `max(1e-4, 4/256 × sum(abs(weighted inputs)))`，不把中间舍入差异宣称为逐位一致。零分流属于合法结果，不强制制造分流。
+
+失败时停止，保留 SHA、具体原生 API/HEP API、rank、日志和卡占用。不绕过原生零 token、量化或布局错误。
+
+## 3. 同进程跑全部 259 次，支持续跑
+
+第 2 步通过后执行；每个 dtype 仅一次 torchrun。
+
+```bash
+for dtype in mxfp8 bf16; do
+  torchrun --standalone --nproc_per_node=8 benchmark_moe_replay.py \
+    --all-steps --dtype "$dtype" --native-quant-type W4A8MXFP \
+    --dies 0,0,0,0,1,1,1,1 --width 5120 --dispatch-aiv 4 --combine-aiv 4 \
+    --library "$PWD/build_vector/libhierarchical_ep.so" --warmup 10 --iterations 100 \
+    --output-dir "logs/moe_native_replay/full_${dtype}" --resume
+done
+```
+
+`--resume` 校验归档、源码、二进制、环境、配置签名，只跳过已完成且正确性通过的调用；
+可先用相同 10/100 参数跑 `--steps 0 243 2`，再 `--all-steps --resume` 补齐。
+注册容量始终按整份归档的上界分配，避免子集和全量改变布局/索引上限。
+当前使用所有调用的总专家记录数上界作为通用 arena 容量，实际传输/输出仍只处理有效记录。
+这会保留较大的 HBM 缓冲区，但不在每次调用重新分配/清零整个 arena；两策略使用同一份缓冲区。
+原生算子内部固有的动态分配保留，HEP 专家排序结果等可变输出仍由框架分配，均在计时范围内。
+
+中断后先确认旧 rank 进程退出，不并发启动两份测试；失败调用不生成有效完成报告。
+更换库、代码、核数或精度后换输出目录，不合并旧结果。初始化报告对应本次进程会话；续跑重新初始化一次正常。
+
+## 4. 报告同语义收益与时间拆解
+
+`summary.json` 中分别报告 Dispatch、Combine、pair、host_pair：
+
+1. `direct_vs_native`：我们的完整 direct 实现相对原生。
+2. `multipath_vs_native`：我们的完整多路径实现相对原生，**本次主要指标**。
+3. `multipath_vs_direct`：同一实现增加多路径的增量收益。
+
+每调用按最慢 rank 的事件/墙钟样本统计六轮 P50；同后端两轮取平均。
+总体先累加每调用时间，再求降幅，不能直接平均百分比。COMPLETE 必须覆盖 259 次、3,094,123 个 token。
+同时保留 `step_NNNN.json` 原始样本、native 实际分支、精度、代码/库 hash、plan 与 sequence。
+不要与之前 `full_dispatch_combine_prequantized_input_v1` 或 raw-matrix 报告相除，边界不同。
+事件时间含 host 提交间隙，host_pair 还含最终同步；这是当前算子接口链的实际成本，不是纯链路带宽。
+
+启动耗时看 `initialization.json`；每调用看 `wall_breakdown_by_rank`：
+`prepare_seconds`、`rebind_seconds`、`oracle_seconds`、`measured_loop_seconds`、`case_wall_seconds`。
+`rebind_seconds` 单列切换策略/真实 token 数时的安全同步与检查；固定调用的重复测量不包含此边界设置。
+因此这是稳态算子链对比，模型接入时仍需计入形状更新/调度成本，不能冒充模型端到端收益。
+原生算子的首次懒初始化可能记入第一次 oracle。
+默认每调用六轮共 **6×(2+10+100)=672 次 pair**；其中 HEP 448 次，native 224 次。
+不能用单个 pair P50 除以整套测试墙钟声称“99.9% 都是初始化”。
+持久化消除了逐调用重启/注册，但数百次真实执行和正确性检查仍需时间，不预报全量必定少于一小时。
+
+## 开发机验证边界
+
+服务器 cam_lyw_92 中做 CANN 编译、CPU 非均匀/空 token/策略切换数值 oracle、源码 selector 阈值和量化模式检查、
+报告/续跑校验；开发机无 NPU。以上是待实验机执行的完整验证流程，不宣称原生或新复用接口已经上卡通过。
+MC2 路径只在选择条件成立时调用；这份 EP8 真实数据不会覆盖 MC2 硬件执行，不能用 ALLTOALL 的通过标记替代它。

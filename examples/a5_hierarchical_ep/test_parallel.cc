@@ -18,7 +18,7 @@ void Packed(Rank& a,Rank& b) {
     const auto bytes=a.state.packed*hep::WireStride(a.c,a.state.phase);
     Check(!(bytes?std::memcmp(a.send.data(),b.send.data(),bytes):0),"parallel packed payload mismatch");
 }
-void CachedExchange(std::vector<Rank>& ranks,const std::vector<std::vector<uint64_t>>& cache) {
+void CachedExchange(std::vector<Rank>& ranks,const std::vector<std::vector<uint64_t>>& cache,bool multipath=true) {
     auto world=ranks.size();
     for(auto& r:ranks) {
         hep::RestoreCounts(r.c,r.mem(),cache[r.c.rank].data(),17,17);
@@ -28,7 +28,7 @@ void CachedExchange(std::vector<Rank>& ranks,const std::vector<std::vector<uint6
                 Check(r.matrix[s*hep::CountPitch(r.c)+d]==ranks[s].counts[d],"cached transpose != actual counts");
             for(uint32_t k=0;k<3;++k) r.matrix[s*hep::CountPitch(r.c)+world+k]=ranks[s].counts[world+k];
         }
-        hep::Plan(r.c,r.mem(),hep::NeedsMultipath(r.state.phase));
+        hep::Plan(r.c,r.mem(),multipath&&hep::NeedsMultipath(r.state.phase));
     }
     for(auto& src:ranks) for(auto& dst:ranks) {
         const auto choice=src.choices[src.c.rank*world+dst.c.rank];
@@ -49,6 +49,7 @@ void ParallelCase(uint32_t world,uint32_t group,uint32_t width,uint32_t dtype,ui
         scaleRef(world),scaleActual(world),expert(world),finalRef(world),finalActual(world);
     std::vector<std::vector<uint64_t>> first(world),second(world);
     for(uint32_t epoch=0;epoch<3;++epoch) {
+        const bool multipath=!ragged||epoch%2; // reused arena: direct -> multi -> direct
         for(uint32_t id=0;id<world;++id) {
             auto& a=actual[id];auto& r=ref[id];auto c=a.c;if(ragged) c.tokens=ragged==2?0:(id+epoch)%4;
             r.state=hep::State{};a.state=hep::State{};
@@ -65,14 +66,14 @@ void ParallelCase(uint32_t world,uint32_t group,uint32_t width,uint32_t dtype,ui
             for(uint32_t core=cores;core-->0;) hep::CopyDispatch(c,a.mem(),scratch[id].work(),source[id].data(),scales[id].data(),core,cores);
             hep::EndPack(c,r.mem(),nullptr);hep::EndPack(c,a.mem(),nullptr);Packed(r,a);
         }
-        Exchange(ref);Exchange(actual);
+        Exchange(ref,multipath);Exchange(actual,multipath);
         for(uint32_t id=0;id<world;++id) {
             auto& a=actual[id];auto& r=ref[id];first[id]=a.matrix;
             hep::PackExpand(r.c,r.mem());hep::PrepareFanout(a.c,a.mem(),scratch[id].work());
             for(uint32_t core=0;core<cores;++core) hep::CopyFanout(a.c,a.mem(),scratch[id].work(),core,cores);
             hep::EndPack(r.c,r.mem(),nullptr);hep::EndPack(a.c,a.mem(),nullptr);Packed(r,a);
         }
-        Exchange(ref);Exchange(actual);
+        Exchange(ref,multipath);Exchange(actual,multipath);
         for(uint32_t id=0;id<world;++id) {
             auto& a=actual[id];auto& r=ref[id];auto c=a.c;second[id]=a.matrix;
             outRef[id].resize(c.capacity*hep::DispatchBytes(c));outActual[id].resize(outRef[id].size());
@@ -101,7 +102,7 @@ void ParallelCase(uint32_t world,uint32_t group,uint32_t width,uint32_t dtype,ui
             const uint64_t bg[]={epoch==2?uint64_t(1)<<30:0,0};
             hep::EndPack(c,r.mem(),bg);hep::EndPack(c,a.mem(),bg);Packed(r,a);
         }
-        Exchange(ref);CachedExchange(actual,second);
+        Exchange(ref,multipath);CachedExchange(actual,second,multipath);
         for(uint32_t id=0;id<world;++id) {
             auto& a=actual[id];auto& r=ref[id];
             for(uint32_t peer=0;peer<world;++peer) {
@@ -112,7 +113,7 @@ void ParallelCase(uint32_t world,uint32_t group,uint32_t width,uint32_t dtype,ui
             for(uint32_t core=cores;core-->0;) hep::ReduceWire(a.c,a.mem(),scratch[id].work(),nullptr,false,true,core,cores);
             hep::EndPack(r.c,r.mem(),nullptr);hep::EndPack(a.c,a.mem(),nullptr);Packed(r,a);
         }
-        Exchange(ref);CachedExchange(actual,first);
+        Exchange(ref,multipath);CachedExchange(actual,first,multipath);
         for(uint32_t id=0;id<world;++id) {
             auto& a=actual[id];auto& r=ref[id];auto c=a.c;if(ragged) c.tokens=ragged==2?0:(id+epoch)%4;
             finalRef[id].resize(c.tokens*c.width*2);finalActual[id].resize(finalRef[id].size());
