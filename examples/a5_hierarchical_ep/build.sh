@@ -38,6 +38,7 @@ python3 "${source_dir}/test_moe_baseline_report.py"
 python3 "${source_dir}/test_real_moe_routes.py"
 python3 "${source_dir}/test_vllm_replay_contract.py"
 python3 "${source_dir}/test_native_replay_runtime.py"
+python3 "${source_dir}/test_moe_stage_timing.py"
 if python3 -c 'import torch' >/dev/null 2>&1; then
   g++ -std=c++17 -O2 -fPIC -shared "${source_dir}/test_codec.cc" -o "${output_dir}/libtest_codec.so"
   python3 "${source_dir}/test_codec.py" "${output_dir}/libtest_codec.so"
@@ -90,7 +91,7 @@ if actual_payload != int(sys.argv[2] == 'vector'):
 print(f'PAYLOAD_BUILD_ABI_PASS impl={sys.argv[2]} (no NPU execution)')
 for name in ('hep_create', 'hep_dispatch', 'hep_create_v2', 'hep_dispatch_v2',
              'hep_matrix_prepare', 'hep_matrix_run', 'hep_matrix_run_mode', 'hep_matrix_read',
-             'hep_plan_timing', 'hep_record_bytes', 'hep_combine', 'hep_synchronize', 'hep_close',
+             'hep_plan_timing', 'hep_stage_timing', 'hep_record_bytes', 'hep_combine', 'hep_synchronize', 'hep_close',
              'hep_set_direct_only', 'hep_set_local_tokens', 'hep_prepare_iteration', 'hep_execution_metrics', 'hep_configure', 'hep_execution_metrics_v2', 'hep_execution_metrics_v3', 'hep_mailbox_probe'):
     getattr(library, name)
 print('ABI_CHECK PASS (no NPU execution)')

@@ -61,6 +61,7 @@ class HierarchicalEP:
         self.lib.hep_execution_metrics_v2.argtypes = [p, p]
         self.lib.hep_execution_metrics_v3.argtypes = [p, p]
         self.lib.hep_plan_timing.argtypes = [p, p]
+        self.lib.hep_stage_timing.argtypes = [p, p, C.c_uint64]
         self.lib.hep_configure.argtypes = [p, u, u, u]
         self.lib.hep_set_local_tokens.argtypes = [p, u]
         self.lib.hep_prepare_iteration.argtypes = [p, u, u]
@@ -235,6 +236,13 @@ class HierarchicalEP:
         data = (C.c_uint64*9)()
         self._check(self.lib.hep_plan_timing(self.handle, data))
         return list(data)
+
+    def stage_timing(self):
+        """Last Dispatch and Combine per-core stamps; diagnostic SYS_CNT ticks."""
+        data = (C.c_uint64*(2*16*32))()
+        self._check(self.lib.hep_stage_timing(self.handle, data, len(data)))
+        return {op: [list(data[(i*16+core)*32:(i*16+core+1)*32]) for core in range(16)]
+                for i, op in enumerate(('dispatch', 'combine'))}
 
     def execution_metrics(self):
         data = (C.c_uint64*23)()

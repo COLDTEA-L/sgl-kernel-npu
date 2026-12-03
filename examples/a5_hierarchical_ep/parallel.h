@@ -2,7 +2,8 @@
 #include "core.h"
 namespace hep {
 constexpr uint32_t End = UINT32_MAX;
-// Descriptor preparation is serial and cheap relative to hidden-width work.
+// Descriptor preparation is serial. Its cost must be measured independently
+// of the vector payload; GM index/list traffic can dominate at large batches.
 // Each worker owns disjoint 512-byte output intervals, including tail rows.
 // No floating-point atomics; contributor order is identical at every core tier.
 struct Work {

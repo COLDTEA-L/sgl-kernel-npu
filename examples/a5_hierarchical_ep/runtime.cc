@@ -461,9 +461,12 @@ struct Runtime {
         l.tails=take(c.capacity*4ULL);l.next=take(c.capacity*4ULL);
         l.waitTrace=take(sizeof(hep::WaitTrace));
         l.fastTopology=take(sizeof(hep::FastTopology));
-        l.planTiming=take(sizeof(hep::PlanTiming));l.bytes=total;
+        l.planTiming=take(sizeof(hep::PlanTiming));
+        l.stageTiming=take(sizeof(hep::StageTiming));l.bytes=total;
         const char* profile=std::getenv("HEP_PROFILE_PLAN");
         device.profilePlan=profile && std::strcmp(profile,"1")==0;
+        const char* stages=std::getenv("HEP_PROFILE_STAGES");
+        device.profileStages=stages && std::strcmp(stages,"1")==0;
         void* allocation=nullptr;
         aclrtMallocAttrValue module{}; module.moduleId=3;
         aclrtMallocAttribute attr{ACL_RT_MEM_ATTR_MODULE_ID,module};
@@ -1007,6 +1010,18 @@ extern "C" int hep_execution_metrics_v3(void* handle,uint64_t* output) {
     r.Sync(r.routeStream);
     CHECK(aclrtMemcpy(output,sizeof(hep::Metrics),r.Pointer(r.device.layout.metrics),
         sizeof(hep::Metrics),ACL_MEMCPY_DEVICE_TO_HOST));
+    API_END
+}
+
+extern "C" int hep_stage_timing(void* handle,uint64_t* output,uint64_t words) {
+    API_BEGIN
+    Require(handle&&output&&words==sizeof(hep::StageTiming)/8,"invalid stage-timing output size");
+    auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);
+    Require(r.device.profileStages,"stage timing requires HEP_PROFILE_STAGES=1 before create");
+    if(r.callerStream) r.Sync(r.callerStream);
+    r.Sync(r.routeStream);
+    CHECK(aclrtMemcpy(output,sizeof(hep::StageTiming),r.Pointer(r.device.layout.stageTiming),
+        sizeof(hep::StageTiming),ACL_MEMCPY_DEVICE_TO_HOST));
     API_END
 }
 

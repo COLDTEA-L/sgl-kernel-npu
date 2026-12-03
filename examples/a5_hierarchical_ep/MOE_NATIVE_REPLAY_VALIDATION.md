@@ -112,6 +112,71 @@ done
 
 失败时停止，保留 SHA、具体原生 API/HEP API、rank、日志和卡占用。不绕过原生零 token、量化或布局错误。
 
+## 2a. 定位 HEP 相对原生的数量级差距（新增，先于全量性能）
+
+8c50508 的实测已确认 vector、4 AIV 和 register32 planner 生效，但 idx243 BF16
+direct Combine 约 51.47 ms，native 约 1.23 ms。direct 本身很慢，不能归因于多路径规划。
+源码中的候选瓶颈包括：core 0 串行分组/链表/索引操作、细粒度向量归并与事件同步、
+阶段屏障，以及 HEP 适配层排序/逆排序/桥接。尚无分阶段硬件证据，不能宣称已确定主因。
+
+更新后先执行第 1 步和第 2 步，确保默认关闭插桩时仍正确；再跑下列诊断。
+沿用第 2 步 NIC/IP 和 8 卡可见性，在干净卡上先测 BF16。当前不跑第 3 步全量性能。
+
+```bash
+torchrun --standalone --nproc_per_node=8 benchmark_moe_replay.py \
+  --steps 243 0 --dtype bf16 --native-quant-type W4A8MXFP \
+  --dies 0,0,0,0,1,1,1,1 --width 5120 --dispatch-aiv 4 --combine-aiv 4 \
+  --library "$PWD/build_vector/libhierarchical_ep.so" --warmup 1 --iterations 3 \
+  --diagnose-stages --output-dir logs/moe_native_replay/diag_bf16_aiv4
+python3 moe_stage_timing.py logs/moe_native_replay/diag_bf16_aiv4/step_*.json \
+  --output logs/moe_native_replay/diag_bf16_aiv4/stages.json
+```
+
+要求 `MOE_REPLAY_SUITE_PASS`、`MOE_STAGE_DIAGNOSTIC_PASS`。每个 HEP round/rank
+保留 3 组 `stage_samples`，每组独立保存本次 Dispatch 与 Combine 的每核时间戳和适配层记录。
+此开关自动启用 `HEP_PROFILE_STAGES=1`，默认关闭，不增加 CCU kernel、gate 或 metadata 轮次。
+插桩会在边界排空管线，增加事件与同步，可能影响重叠；结果 `timing_mode=diagnostic_instrumented`，
+summary 的 `comparisons` 故意为空，**不能把诊断总耗时当成收益结果**。
+
+阶段含义（`stages.json` 的每个 `cores[i]`）：
+
+| 区间 | Dispatch | Combine |
+| --- | --- | --- |
+| prepare_primary | core 0 构建首副本描述符 | core 0 清索引、按 token 分组、构建首轮归并链表 |
+| payload_primary | 多核复制首副本 payload | 多核加权归并为首轮 wire payload |
+| prepare_secondary | core 0 构建 fanout 描述符 | core 0 清索引、构建返回阶段分组 |
+| payload_secondary | 多核 fanout 复制 | 多核归并返回阶段 wire payload |
+| prepare_output | core 0 构建专家映射 | core 0 构建最终 token 归并链表 |
+| payload_output | 多核复制专家输入/scale | 多核写回最终 token 输出 |
+| endpack_* | 计数/背景预算发布准备 | 同左 |
+| exchange_* | 计数/控制交换、规划、XN/CKE 发布、CCU 等待 | 同左，含复用路径 |
+| barrier_* | 本核完成工作后的核间等待与缓存维护 | 同左 |
+
+读取原则：
+
+- 先看 **direct、idx243、Combine**，逐 rank 找 core 0 最大区间，再看其他核对应屏障。
+  若 core 0 prepare 很长、其他核在其后 barrier 很长，是串行准备阻塞，不是所有核都在算。
+- 若 payload 占主导，再把上述命令核数改成 8，输出改为 `diag_bf16_aiv8` 重跑。
+  4→8 核不缩短 core 0 prepare 是正常的；不能因此否定多核 payload。
+- `exchange_*` 不是纯链路耗时：它也包含对端等待、规划和发布。只有这里占主导，才继续用
+  已有 planner timing / CCU profiler 细分。不要把核间 barrier 计成 CCU 通信时间。
+- `bridge.device_interval_us` 中 `dispatch_raw_submitted` 和 `combine_raw_submitted`
+  是前一 stream event 到外部 C API 之后 event 的区间，包含算子执行及提交间隙；
+  对应 `host_interval_us` 仅是 host 提交时长。`layout_enqueued` 是计数读回后的
+  专家排序/索引/直方图，`inverse_copy_enqueued` 是归并前逆排序复制。
+  producer/raw sync 的 host 时间包含等待先前设备工作的时间，**不能再与设备区间相加**。
+- device 阶段默认只报原始 SYS_CNT ticks 和本核占比，不假设 ticks=ns 或使用 AIV 主频换算。
+  此时间跨度不包含 kernel 启动、入口首次缓存刷新、trace 初始化及末尾 trace 刷新，
+  不能将 `total_ticks` 当作完整 host/API 时间；与适配层 event 区间并排查看。
+  只有独立确认硬件 SYS_CNT 频率后才给解析器传 `--syscnt-hz`。
+  不跨 rank 比绝对时间戳，不把各核/各 rank 最大区间相加冒充一个算子耗时。
+- 一个诊断采样对应一次实际执行；性能报告的阶段 P50、pair P50 不保证可相加。
+  summary 的 `call_p50_sum_us` 是调用 P50 之和；`comparisons` 的单位始终是百分比降幅。
+
+回传 4 核的两个 `step_*.json`、`stages.json` 及 profile 日志；若已跑 8 核也一并提供。
+若插桩异常，保留具体 rank/core/traceback，不跳过不完整记录或替换时钟单位。
+硬件占比出来后再确定优化对象；不能仅凭代码循环估计这 51 ms 的构成。
+
 ## 3. 同进程跑全部 259 次，支持续跑
 
 第 2 步通过后执行；每个 dtype 仅一次 torchrun。

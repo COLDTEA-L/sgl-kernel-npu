@@ -33,6 +33,10 @@ class HepReplay:
         import torch
         self.ep=ep;self.args=args;self.dtype=dtype;self.device_op=device_op
         self.stream=torch.npu.current_stream();self.quant=args.dtype=='mxfp8'
+        self.trace=None
+        if args.diagnose_stages:
+            from moe_stage_timing import BridgeTrace
+            self.trace=BridgeTrace(self.stream)
         self.raw=torch.empty((ep.capacity,args.width),dtype=torch.uint8 if self.quant else torch.bfloat16,device='npu')
         self.ids=torch.empty(ep.capacity,dtype=torch.int32,device='npu')
         self.count=torch.empty(1,dtype=torch.int64,device='npu')
@@ -54,27 +58,38 @@ class HepReplay:
 
     def dispatch(self):
         import torch
+        if self.trace:self.trace.mark('dispatch_enter')
         data,scales=self.quantize(self.x)
+        if self.trace:self.trace.mark('quant_enqueued')
         self.stream.synchronize()  # torch_npu producer queue -> external C API
+        if self.trace:self.trace.mark('dispatch_producer_synced')
         self.ep._check(self.ep.lib.hep_dispatch_v2(self.ep.handle,self.stream.npu_stream,data.data_ptr(),
             self.routes.data_ptr(),self.experts.data_ptr(),self.weights.data_ptr(),0,self.raw.data_ptr(),
             self.ids.data_ptr(),self.count.data_ptr(),scales.data_ptr() if scales is not None else 0,
             self.scales.data_ptr() if self.scales is not None else 0))
+        if self.trace:self.trace.mark('dispatch_raw_submitted')
         self.stream.synchronize()
+        if self.trace:self.trace.mark('dispatch_raw_synced')
         n=int(self.count.item())
+        if self.trace:self.trace.mark('count_read')
         if not 0<=n<=self.ep.capacity:raise RuntimeError('invalid HEP expert count')
         ids=self.ids[:n];order=torch.argsort(ids,stable=True).long();inverse=torch.argsort(order).long()
         payload=self.raw[:n].index_select(0,order)
         if self.quant:payload=payload.view(self.dtype)
         scale=self.scales[:n].index_select(0,order) if self.scales is not None else None
         counts=torch.histc(ids,bins=384//self.ep.world,min=0,max=384//self.ep.world).to(torch.int64)
+        if self.trace:self.trace.mark('layout_enqueued')
         return payload,scale,counts,(inverse,n)
 
     def combine(self,y,metadata):
+        if self.trace:self.trace.mark('combine_enter')
         inverse,n=metadata
         self.expert[:n].copy_(y.index_select(0,inverse))
+        if self.trace:self.trace.mark('inverse_copy_enqueued')
         self.stream.synchronize()
+        if self.trace:self.trace.mark('combine_producer_synced')
         self.ep._check(self.ep.lib.hep_combine(self.ep.handle,self.stream.npu_stream,self.expert.data_ptr(),0,0,self.final.data_ptr()))
+        if self.trace:self.trace.mark('combine_raw_submitted')
         return self.final
 
 
@@ -96,7 +111,10 @@ def main():
     p.add_argument('--library',type=Path,default=ROOT/'build_vector/libhierarchical_ep.so')
     p.add_argument('--output-dir',type=Path,required=True)
     p.add_argument('--resume',action='store_true')
+    p.add_argument('--diagnose-stages',action='store_true',help='instrument AIV stages and HEP adapter; diagnostic only, not performance results')
     args=p.parse_args()
+    if args.diagnose_stages:os.environ['HEP_PROFILE_STAGES']='1'
+    elif os.environ.get('HEP_PROFILE_STAGES')=='1':p.error('use --diagnose-stages to label instrumented results')
     if args.width<64 or args.width%64 or args.iterations<1 or args.warmup<0:p.error('width multiple64, positive iterations and nonnegative warmup required')
     startup=time.perf_counter()
     import torch
@@ -134,12 +152,12 @@ def main():
         files=[Path(inspect.getfile(module)) for module in (native,forward,device_op,moe_utils,moe_quant,quant_utils)]
         files += [ROOT/name for name in ('benchmark_moe_replay.py','native_replay_adapter.py','vllm_replay_contract.py',
                   'real_moe_routes.py','real_moe_validation.py','moe_baseline_report.py','hierarchical_ep.py','replay_numeric.py',
-                  'native_replay_runtime.py')]
+                  'native_replay_runtime.py','moe_stage_timing.py')]
         files += [args.library,args.library.parent/'libhep_device.so']
         source={str(path.name):sha256(path) for path in files}
         config={k:v for k,v in vars(args).items() if k not in ('steps','all_steps','output_dir','resume','archive','library')}
         env={k:os.environ.get(k) for k in ('HCCL_OP_EXPANSION_MODE','HCCL_ALGO','HCCL_BUFFSIZE','TASK_QUEUE_ENABLE',
-            'ASCEND_LAUNCH_BLOCKING','HEP_REFERENCE_PLANNER','HEP_COMPACT64_PLANNER','HEP_PROFILE_PLAN','HEP_DEBUG_WAIT_POLLS')}
+            'ASCEND_LAUNCH_BLOCKING','HEP_REFERENCE_PLANNER','HEP_COMPACT64_PLANNER','HEP_PROFILE_PLAN','HEP_PROFILE_STAGES','HEP_DEBUG_WAIT_POLLS')}
         identity=dict(config=config,world=world,archive_sha256=sha256(args.archive),source=source,
                       torch=torch.__version__,torch_npu=torch_npu.__version__,environment=env,scope=SCOPE,
                       native_contract=native_contract,native_runtime_config=runtime_config)
@@ -262,7 +280,7 @@ def main():
                     expected_sequence+=14
                     if ep.synchronize()['sequence']!=expected_sequence:raise RuntimeError('sequence changed across reused contexts')
                 oracle_seconds+=time.perf_counter()-check_start
-                samples=[];dist.barrier();loop_start=time.perf_counter()
+                samples=[];stage_samples=[];dist.barrier();loop_start=time.perf_counter()
                 for iteration in range(args.warmup+args.iterations):
                     torch.npu.synchronize();began=time.perf_counter_ns()
                     events[0].record(stream);result=provider.dispatch();events[1].record(stream)
@@ -270,6 +288,12 @@ def main():
                     torch.npu.synchronize();wall=(time.perf_counter_ns()-began)/1000
                     if iteration>=args.warmup:samples.append([events[0].elapsed_time(events[1])*1000,
                         events[1].elapsed_time(events[2])*1000,events[0].elapsed_time(events[2])*1000,wall])
+                    if args.diagnose_stages:
+                        if backend!='native' and iteration>=args.warmup:
+                            # Both operation buffers survive until the next pair.
+                            # Read after completion, before validation launches.
+                            stage_samples.append(dict(device=ep.stage_timing(),bridge=hep.trace.snapshot()))
+                        dist.barrier()  # diagnostic reads must not skew peer arrival next iteration
                     if iteration!=args.warmup+args.iterations-1:del result,output
                 measured_loop_seconds+=time.perf_counter()-loop_start
                 check_start=time.perf_counter();last=check_dispatch(result,False);del last
@@ -282,7 +306,7 @@ def main():
                     if metrics['plan_calls']!=int(backend=='multipath'):raise RuntimeError('planner mode mismatch after policy switch')
                     if backend=='direct' and status['relay_bytes']:raise RuntimeError('direct published alternate bytes')
                 oracle_seconds+=time.perf_counter()-check_start
-                gathered=[None]*world;dist.all_gather_object(gathered,dict(samples=samples,status=status,metrics=metrics,numeric_error=numeric_error))
+                gathered=[None]*world;dist.all_gather_object(gathered,dict(samples=samples,status=status,metrics=metrics,numeric_error=numeric_error,stage_samples=stage_samples))
                 if rank==0:rounds.append(dict(backend=backend,timings=slowest_timings(gathered),ranks=gathered))
                 print(f'MOE_REPLAY_ROUND_PASS rank={rank} step={index} backend={backend} sequence={expected_sequence}',flush=True)
             walls=[None]*world;dist.all_gather_object(walls,dict(prepare_seconds=prepare_seconds,oracle_seconds=oracle_seconds,rebind_seconds=rebind_seconds,
@@ -291,6 +315,7 @@ def main():
                 timings={b:{s:statistics.mean(r['timings'][s]['p50_us'] for r in rounds if r['backend']==b)
                             for s in ('dispatch','combine','pair','host_pair')} for b in ('native','direct','multipath')}
                 report=dict(scope=SCOPE,status='CORRECT',signature=signature,selection=selection,workload=replay['identity'],
+                    timing_mode='diagnostic_instrumented' if args.diagnose_stages else 'performance',
                     timings=timings,rounds=rounds,wall_breakdown_by_rank=walls,identity=identity,
                     includes=['quantization','permutation','counts','dispatch','expert_layout','inverse_permutation','weighted_combine','host_bridge'],
                     excludes=['router','expert_GEMM','initialization','input_preparation','oracles'],

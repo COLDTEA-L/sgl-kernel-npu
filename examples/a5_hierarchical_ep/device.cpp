@@ -216,9 +216,28 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
 #else
 #define HEP_PAYLOAD(name) hep::name
 #endif
+__aicore__ inline void StageBegin(hep::Device d,uint32_t op) {
+    if(!d.profileStages) return;
+    auto* t=reinterpret_cast<__gm__ hep::StageTiming*>(d.arena+d.layout.stageTiming);
+    for(uint32_t i=0;i<hep::StageTimingSlots;++i) t->value[op][get_block_idx()][i]=0;
+}
+__aicore__ inline void StageMark(hep::Device d,uint32_t op,uint32_t slot) {
+    if(!d.profileStages) return;
+    auto* t=reinterpret_cast<__gm__ hep::StageTiming*>(d.arena+d.layout.stageTiming);
+    // Diagnostic only: draining pipes exposes stage boundaries and perturbs
+    // overlap. Raw SYS_CNT ticks, never assumed to be ns or core clock cycles.
+    t->value[op][get_block_idx()][slot]=HepPlanClock();
+}
+__aicore__ inline void StageEnd(hep::Device d,uint32_t op) {
+    if(!d.profileStages) return;
+    auto* t=reinterpret_cast<__gm__ hep::StageTiming*>(d.arena+d.layout.stageTiming);
+    t->value[op][get_block_idx()][17]=1;
+    Flush(d.arena);
+}
 [[bisheng::core_ratio(0,1)]] __global__ __aicore__ void DispatchKernel(hep::Device d,hep::DispatchArgs a,uint64_t epoch) {
     const auto core=get_block_idx(),cores=get_block_num();
     Flush(d.arena);auto m=GetMemory(d);auto w=GetWork(d);
+    StageBegin(d,0);StageMark(d,0,0);
     if(core==0&&m.state->error!=hep::DeviceTimeout) {
         hep::Store(m.state,hep::State{});hep::Store(Metrics(d),hep::Metrics{});
         Metrics(d)->aivBlocks=cores;*CacheEpoch(d)=0;
@@ -226,57 +245,70 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
         hep::PrepareDispatch(local,m,w,reinterpret_cast<__gm__ int32_t*>(a.ranks),
             reinterpret_cast<__gm__ int32_t*>(a.experts),reinterpret_cast<__gm__ float*>(a.weights),a.scales!=0);
     }
-    Barrier(d);if(m.state->error==hep::DeviceTimeout) return;
+    StageMark(d,0,1);
+    Barrier(d);StageMark(d,0,2);if(m.state->error==hep::DeviceTimeout) return;
     HEP_PAYLOAD(CopyDispatch)(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.hidden),
         reinterpret_cast<__gm__ uint8_t*>(a.scales),core,cores);
-    Barrier(d);
-    if(core==0) {
-        hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
-        if(Exchange(d,epoch,0)) hep::PrepareFanout(d.config,m,w);
-    }
-    Barrier(d);if(m.state->error==hep::DeviceTimeout) return;
+    StageMark(d,0,3);Barrier(d);StageMark(d,0,4);
+    if(core==0) hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
+    StageMark(d,0,5);
+    bool exchanged=false;
+    if(core==0) exchanged=Exchange(d,epoch,0);
+    StageMark(d,0,6);
+    if(core==0&&exchanged) hep::PrepareFanout(d.config,m,w);
+    StageMark(d,0,7);
+    Barrier(d);StageMark(d,0,8);if(m.state->error==hep::DeviceTimeout) return;
     HEP_PAYLOAD(CopyFanout)(d.config,m,w,core,cores);
-    Barrier(d);
-    if(core==0) {
-        hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
-        if(Exchange(d,epoch,0)) {
+    StageMark(d,0,9);Barrier(d);StageMark(d,0,10);
+    if(core==0) hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
+    StageMark(d,0,11);
+    if(core==0) exchanged=Exchange(d,epoch,0);
+    StageMark(d,0,12);
+    if(core==0&&exchanged) {
             hep::PrepareExperts(d.config,m,w,reinterpret_cast<__gm__ int32_t*>(a.ids),
                 reinterpret_cast<__gm__ uint64_t*>(a.count),a.outputScales!=0);
             if(!m.state->error) *CacheEpoch(d)=epoch;
-        }
     }
-    Barrier(d);if(m.state->error==hep::DeviceTimeout) return;
+    StageMark(d,0,13);
+    Barrier(d);StageMark(d,0,14);if(m.state->error==hep::DeviceTimeout) return;
     HEP_PAYLOAD(CopyExpertPart)(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.output),hep::DispatchBytes(d.config),0,core,cores);
     HEP_PAYLOAD(CopyExpertPart)(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.outputScales),hep::ScaleBytes(d.config),hep::DispatchBytes(d.config),core,cores);
-    Barrier(d);
+    StageMark(d,0,15);Barrier(d);StageMark(d,0,16);StageEnd(d,0);
 }
 [[bisheng::core_ratio(0,1)]] __global__ __aicore__ void CombineKernel(hep::Device d,hep::CombineArgs a,uint64_t epoch) {
     const auto core=get_block_idx(),cores=get_block_num();const auto dispatchEpoch=epoch;
     Flush(d.arena);auto m=GetMemory(d);auto w=GetWork(d);
+    StageBegin(d,1);StageMark(d,1,0);
     if(core==0) {
         hep::Store(Metrics(d),hep::Metrics{});Metrics(d)->aivBlocks=cores;
         hep::PrepareReduction(d.config,m,w,false);
     }
-    Barrier(d);if(m.state->error==hep::DeviceTimeout) return;
+    StageMark(d,1,1);
+    Barrier(d);StageMark(d,1,2);if(m.state->error==hep::DeviceTimeout) return;
     HEP_PAYLOAD(ReduceWire)(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.input),a.weighted!=0,false,core,cores);
-    Barrier(d);
-    if(core==0) {
-        hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
-        if(Exchange(d,epoch,dispatchEpoch)) hep::PrepareReduction(d.config,m,w,true);
-    }
-    Barrier(d);if(m.state->error==hep::DeviceTimeout) return;
+    StageMark(d,1,3);Barrier(d);StageMark(d,1,4);
+    if(core==0) hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
+    StageMark(d,1,5);
+    bool exchanged=false;
+    if(core==0) exchanged=Exchange(d,epoch,dispatchEpoch);
+    StageMark(d,1,6);
+    if(core==0&&exchanged) hep::PrepareReduction(d.config,m,w,true);
+    StageMark(d,1,7);
+    Barrier(d);StageMark(d,1,8);if(m.state->error==hep::DeviceTimeout) return;
     HEP_PAYLOAD(ReduceWire)(d.config,m,w,nullptr,false,true,core,cores);
-    Barrier(d);
-    if(core==0) {
-        hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
-        if(Exchange(d,epoch,dispatchEpoch)) {
+    StageMark(d,1,9);Barrier(d);StageMark(d,1,10);
+    if(core==0) hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
+    StageMark(d,1,11);
+    if(core==0) exchanged=Exchange(d,epoch,dispatchEpoch);
+    StageMark(d,1,12);
+    if(core==0&&exchanged) {
             auto local=d.config;local.tokens=d.localTokens;hep::PrepareFinal(local,m,w);
-        }
     }
-    Barrier(d);if(m.state->error==hep::DeviceTimeout) return;
+    StageMark(d,1,13);
+    Barrier(d);StageMark(d,1,14);if(m.state->error==hep::DeviceTimeout) return;
     auto local=d.config;local.tokens=d.localTokens;
     HEP_PAYLOAD(ReduceFinal)(local,m,w,reinterpret_cast<__gm__ uint8_t*>(a.output),core,cores);
-    Barrier(d);
+    StageMark(d,1,15);Barrier(d);StageMark(d,1,16);StageEnd(d,1);
 }
 
 // One logical communication stage: FullCounts gate, then payload gate.

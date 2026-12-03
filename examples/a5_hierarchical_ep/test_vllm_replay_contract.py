@@ -42,5 +42,10 @@ class Contract(unittest.TestCase):
             with self.assertRaises(ValueError):summarize([a,bad],[0,1])
         with self.assertRaises(ValueError):summarize([a,a],[0,1])
 
+    def test_diagnostic_is_not_a_performance_comparison(self):
+        a=self.report(0,10,12,8);a['timing_mode']='diagnostic_instrumented'
+        self.assertEqual(summarize([a],[0])['comparisons'],{})
+        with self.assertRaises(ValueError):summarize([a,self.report(1,10,12,8)],[0,1])
+
 
 if __name__=='__main__':unittest.main()

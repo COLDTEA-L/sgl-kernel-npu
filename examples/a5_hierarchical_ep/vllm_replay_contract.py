@@ -70,9 +70,11 @@ def summarize(reports,requested):
     import math
     if not reports:return dict(status='PARTIAL',completed_steps=[],requested_steps=requested)
     signature=reports[0]['signature'];indices=[]
+    timing_mode=reports[0].get('timing_mode','performance')
     for report in reports:
         if report['scope']!=SCOPE or report['status']!='CORRECT' or report['signature']!=signature:
             raise ValueError('incompatible or unvalidated report')
+        if report.get('timing_mode','performance')!=timing_mode:raise ValueError('mixed diagnostic/performance reports')
         index=report['workload']['step_index'];indices.append(index)
         if [r['backend'] for r in report['rounds']]!=list(ORDER):raise ValueError('incomplete ABC-CBA')
         for backend in ('native','direct','multipath'):
@@ -84,7 +86,11 @@ def summarize(reports,requested):
     result=dict(scope=SCOPE,signature=signature,status='COMPLETE' if sorted(indices)==sorted(requested) else 'PARTIAL',
                 completed_steps=indices,requested_steps=requested,call_p50_sum_us=totals,
                 native_methods=dict(Counter(r['selection']['native'] for r in reports)),
-                comparisons={},total_tokens=sum(r['workload']['tokens'] for r in reports))
+                comparisons={},comparison_unit='percent_reduction',timing_mode=timing_mode,
+                total_tokens=sum(r['workload']['tokens'] for r in reports))
+    if timing_mode=='diagnostic_instrumented':
+        result['note']='Instrumented diagnostic only; no performance comparisons. Read stage_samples.'
+        return result
     for name,a,b in (('direct_vs_native','native','direct'),('multipath_vs_native','native','multipath'),
                      ('multipath_vs_direct','direct','multipath')):
         result['comparisons'][name]={s:100*(1-totals[b][s]/totals[a][s]) for s in totals[a]}
