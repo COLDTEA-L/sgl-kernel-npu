@@ -3,9 +3,16 @@ set -euo pipefail
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 output_dir=${BUILD_DIR:-"${source_dir}/build"}
 mkdir -p "${output_dir}"
+case ${HEP_PAYLOAD_IMPL:-vector} in
+  vector) payload_define=-DHEP_VECTOR_PAYLOAD=1 ;;
+  scalar) payload_define=-DHEP_VECTOR_PAYLOAD=0 ;;
+  *) echo "HEP_PAYLOAD_IMPL must be vector or scalar" >&2; exit 1 ;;
+esac
 g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_core.cc" -o "${output_dir}/test_core"
 "${output_dir}/test_core" ${HEP_TEST_LEGACY_FP32:+--legacy-fp32}
 g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_parallel.cc" -o "${output_dir}/test_parallel"
+g++ -std=c++17 -O2 -ffp-contract=off -Wall -Wextra -Werror "${source_dir}/test_payload_pipeline.cc" -o "${output_dir}/test_payload_pipeline"
+"${output_dir}/test_payload_pipeline"
 "${output_dir}/test_parallel"
 g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_channel_protocol.cc" -o "${output_dir}/test_channel_protocol"
 "${output_dir}/test_channel_protocol"
@@ -47,20 +54,20 @@ fi
 export LD_LIBRARY_PATH="${cann_root}/lib64:${LD_LIBRARY_PATH:-}"
 "${compiler}" --version
 "${compiler}" -xcce --cce-aicore-arch=dav-c310-vec -std=c++17 -O2 -fPIC \
-  -DREGISTER_BASE -DNPU_ARCH=3510 -I"${ascendc_root}" -I"${ascendc_root}/interface" -I"${ascendc_root}/impl" -I"${source_dir}" -I"${cann_root}/include" \
+  "${payload_define}" -DREGISTER_BASE -DNPU_ARCH=3510 -I"${ascendc_root}" -I"${ascendc_root}/interface" -I"${ascendc_root}/impl" -I"${source_dir}" -I"${cann_root}/include" \
   -I"${cann_root}/pkg_inc" -I"${cann_root}/pkg_inc/runtime" -I"${cann_root}/pkg_inc/runtime/runtime" \
   -mllvm -cce-aicore-dcci-insert-for-scalar=false \
   -c "${source_dir}/device.cpp" -o "${output_dir}/device.o"
 "${compiler}" -shared --cce-fatobj-link "${output_dir}/device.o" \
   -L"${cann_root}/lib64" -lruntime -lascendcl -o "${output_dir}/libhep_device.so"
 g++ -std=c++17 -O2 -fPIC -shared -Wall -Wextra -Werror \
-  -I"${source_dir}" -isystem "${cann_root}/include" \
+  "${payload_define}" -I"${source_dir}" -isystem "${cann_root}/include" \
   -isystem "${cann_root}/include/hccl" -isystem "${cann_root}/include/hcomm" \
   -isystem "${cann_root}/include/hcomm/ccu" -isystem "${cann_root}/pkg_inc/hcomm/ccu" \
   "${source_dir}/runtime.cc" -L"${output_dir}" -lhep_device \
   -L"${cann_root}/lib64" -lhcomm -lhccl -lascendcl -lruntime -lc_sec -pthread \
   -Wl,-rpath,'$ORIGIN' -Wl,-rpath,"${cann_root}/lib64" -o "${output_dir}/libhierarchical_ep.so"
-python3 - "${output_dir}/libhierarchical_ep.so" <<'PY'
+python3 - "${output_dir}/libhierarchical_ep.so" "${HEP_PAYLOAD_IMPL:-vector}" <<'PY'
 import ctypes, sys
 import re, subprocess
 symbols = subprocess.check_output(['nm', '-D', '--undefined-only', sys.argv[1]], text=True)
@@ -72,6 +79,10 @@ if unsupported_control:
     raise RuntimeError(f'CCU chunk graph must use unrolled immediate conditions: {unsupported_control}')
 print('CCU_GRAPH_ABI_PASS no_sub_imports=1 no_while_imports=1 no_var_compare_imports=1 (no CCU registration or NPU execution)')
 library = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
+actual_payload = library.hep_payload_implementation()
+if actual_payload != int(sys.argv[2] == 'vector'):
+    raise RuntimeError('host/device payload build mismatch; check LD_LIBRARY_PATH')
+print(f'PAYLOAD_BUILD_ABI_PASS impl={sys.argv[2]} (no NPU execution)')
 for name in ('hep_create', 'hep_dispatch', 'hep_create_v2', 'hep_dispatch_v2',
              'hep_matrix_prepare', 'hep_matrix_run', 'hep_matrix_run_mode', 'hep_matrix_read',
              'hep_plan_timing', 'hep_record_bytes', 'hep_combine', 'hep_synchronize', 'hep_close',

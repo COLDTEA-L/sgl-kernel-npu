@@ -38,7 +38,7 @@ void CachedExchange(std::vector<Rank>& ranks,const std::vector<std::vector<uint6
         std::copy(input,input+bytes,output);
     }
 }
-void ParallelCase(uint32_t world,uint32_t group,uint32_t width,uint32_t dtype,uint32_t cores,bool weighted) {
+void ParallelCase(uint32_t world,uint32_t group,uint32_t width,uint32_t dtype,uint32_t cores,bool weighted,bool signedWeights=false) {
     std::vector<Rank> ref,actual;std::vector<Scratch> scratch;
     for(uint32_t r=0;r<world;++r) {
         ref.emplace_back(r,world,group,0,width,dtype,hep::Bf16);
@@ -55,7 +55,7 @@ void ParallelCase(uint32_t world,uint32_t group,uint32_t width,uint32_t dtype,ui
             for(uint32_t t=0;t<c.tokens;++t) for(uint32_t k=0;k<c.topk;++k) {
                 auto i=t*c.topk+k;
                 r.routes[i]=a.routes[i]=epoch==1?0:(id*3+t+k/2+epoch)%world;
-                r.experts[i]=a.experts[i]=k%3;r.weights[i]=a.weights[i]=(k+1)*.03125F;
+                r.experts[i]=a.experts[i]=k%3;r.weights[i]=a.weights[i]=(k+1)*.03125F*(signedWeights&&k%2?-1.0F:1.0F);
             }
             source[id].resize(c.tokens*hep::DispatchBytes(c));scales[id].resize(c.tokens*hep::ScaleBytes(c));
             for(uint32_t i=0;i<source[id].size();++i) source[id][i]=uint8_t(i+id*31+epoch);
@@ -139,6 +139,7 @@ void CacheErrors() {
     std::puts("COUNT_CACHE_PASS transpose/generation/count-drift/fresh-budget");
 }
 }
+#ifndef HEP_PARALLEL_NO_MAIN
 int main() {
     try {
         CacheErrors();
@@ -154,3 +155,5 @@ int main() {
         return 0;
     } catch(const std::exception& e) {std::fprintf(stderr,"PARALLEL_FAIL %s\n",e.what());return 1;}
 }
+
+#endif

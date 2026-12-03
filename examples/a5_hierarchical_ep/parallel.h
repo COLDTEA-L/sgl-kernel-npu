@@ -72,6 +72,7 @@ HEP_FN void CopyDispatch(Config c,Memory m,Work w,HEP_GM const uint8_t* input,
 HEP_FN void PrepareFanout(Config c,Memory m,Work w) {
     m.state->phase=DispatchExpand;BeginPack(c,m);
     if(m.state->error) return;
+    for(uint64_t i=0;i<m.state->received;++i) w.head[i]=w.tail[i]=End;
     for(uint32_t peer=0;peer<c.world;++peer) {
         if(m.groups[peer]!=m.groups[c.rank]) continue;
         for(uint64_t i=0;i<m.state->received;++i) {
@@ -81,7 +82,11 @@ HEP_FN void PrepareFanout(Config c,Memory m,Work w) {
             for(uint32_t k=0;k<c.topk;++k) if(Routes(row)[k].rank==int32_t(peer)) found=true;
             if(!found) continue;
             if(!Reserve(c,m,peer)) return;
-            w.task[m.state->packed++]=i;
+            const uint32_t out=uint32_t(m.state->packed++);
+            w.task[out]=i;w.next[out]=End;
+            if(w.tail[i]==End) w.head[i]=out;
+            else w.next[w.tail[i]]=out;
+            w.tail[i]=out;
         }
     }
 }

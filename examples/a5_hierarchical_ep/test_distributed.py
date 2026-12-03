@@ -71,6 +71,7 @@ def main():
     p.add_argument("--topk", type=int, default=6)
     p.add_argument("--iterations", type=int, default=6)
     p.add_argument("--pattern", choices=("cycle", "spread", "hot", "local", "pair"), default="cycle")
+    p.add_argument("--library", help="absolute path to scalar/vector build libhierarchical_ep.so")
     p.add_argument("--dispatch-aiv", type=int, choices=(1, 2, 4, 8, 16), default=1)
     p.add_argument("--combine-aiv", type=int, choices=(1, 2, 4, 8, 16), default=1)
     p.add_argument("--mailbox-probe-rounds", type=int, default=0, help="1..64 local handshakes, then exit; no Dispatch")
@@ -88,6 +89,7 @@ def main():
     p.add_argument("--dispatch-dtype", choices=("fp32", "bf16", "mxfp8"), default="mxfp8")
     p.add_argument("--combine-dtype", choices=("fp32", "bf16"), default="bf16")
     p.add_argument("--direct-only", action="store_true", help="same fused engine with optional paths disabled")
+    p.add_argument("--signed-inputs", action="store_true", help="alternate input/weight signs to exercise vector cancellation")
     p.add_argument("--prequantized", action="store_true", help="pass FP8+scale instead of BF16 to the MX dispatch adapter")
     args = p.parse_args()
     if not 0 <= args.mailbox_probe_rounds <= 64 or (args.mailbox_probe_rounds and args.inject):
@@ -117,7 +119,7 @@ def main():
     ep = HierarchicalEP(args.tokens, args.width, args.topk,
                         groups=[r//args.group_size for r in range(world)],
                         nodes=[r//args.ranks_per_node for r in range(world)],
-                        dies=dies, max_paths=args.max_paths,
+                        dies=dies, library=args.library, max_paths=args.max_paths,
                         capacity=1 if args.inject == "capacity" else None,
                         enable_l1=args.enable_l1, manifest=args.manifest,
                         dispatch_dtype=dispatch_dtype, combine_dtype=combine_dtype, direct_only=args.direct_only, dispatch_aiv=args.dispatch_aiv,
@@ -170,6 +172,9 @@ def main():
     for epoch in range(args.iterations):
         mode = ("spread", "hot", "local")[epoch % 3] if args.pattern == "cycle" else args.pattern
         x, routes, experts, weights = fixture(rank, world, args.tokens, args.width, args.topk, epoch, mode)
+        if args.signed_inputs:
+            x *= torch.where(torch.arange(args.width) % 2 == 0, 1.0, -1.0)
+            weights *= torch.where(torch.arange(args.topk) % 2 == 0, 1.0, -1.0)
         if args.dispatch_dtype == "mxfp8":
             # Different block magnitudes detect lost, swapped or incorrectly flattened scales.
             x = x * torch.exp2((torch.arange(args.width)//32 % 5).float()-2)

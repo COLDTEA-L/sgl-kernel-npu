@@ -1,5 +1,7 @@
 # 融合版上机验证：yuanwen_dsk / CANN 9.3.0
 
+**`feature/aiv-payload-pipeline` 分支请先按 [PAYLOAD_PIPELINE_VALIDATION.md](PAYLOAD_PIPELINE_VALIDATION.md) 第1–4步执行。不要按下方历史拉取命令切回旧分支；引用本文件 helper/错误注入用例时显式指定 vector 库。**
+
 **matrix-comm-test-wip 的本轮优化请先按 MATRIX_VALIDATION.md 第1步拉取/编译，再执行本文件第2步及以后；不要切回本文件旧分支。该分支注册3个 profile，并新增 `self_copy=ccu_grouped self_overlap=1`，每次算子仍只启动1个。**
 
 独立使用主功能分支时按 1–8 顺序执行。**本轮不要求 FP32 NPU 回归**，目标是 MXFP8 Dispatch / BF16 Combine，并以 BF16/BF16 排查量化以外的问题。旧版 100 轮 PASS 不能替代新版验证。以下命令在有卡机器的 `yuanwen_dsk` 容器内运行。
@@ -380,7 +382,7 @@ ACL events 由 C API 直接记录在 AIV caller stream 上，最终 AIV 已等�
 
 另用现场 `msprof` 对低迭代次数的微基准采样，确认每个 C API 算子实际为一个 DispatchKernel/CombineKernel 加一个 CCU 执行，热路径没有 HCCL AllGather、逐 peer SubmitKernel/WaitKernel。不要仅凭 `HEP_EXECUTION_PROFILE` 静态标记宣称 trace 已验证。不同 profiler 版本的启动方式以现场工具为准。
 
-比较 MoonEP/原生算子时，必须固定路由、dtype、scale、容量、权重、归并精度规则及计时边界。测试框架里的 CPU reference 与 Gloo 不计入算子时间。报告模拟收益与实测收益时分开列出；单核描述符准备、标量复制/归并、Dispatch 两轮计数及多核/阶段屏障仍可能主导时延。
+比较 MoonEP/原生算子时，必须固定路由、dtype、scale、容量、权重、归并精度规则及计时边界。测试框架里的 CPU reference 与 Gloo 不计入算子时间。报告模拟收益与实测收益时分开列出；单核描述符准备、Dispatch 两轮计数及多核/阶段屏障仍可能主导时延；旧 scalar 构建还包含逐字节复制/逐元素归并。
 
 ## 6a. 计数开关与 AIV 核数性能对照
 

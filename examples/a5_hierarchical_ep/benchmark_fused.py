@@ -47,6 +47,7 @@ def main():
     p.add_argument("--background-bytes", type=int, default=0)
     p.add_argument("--require-multipath", action="store_true")
     p.add_argument("--output", default="logs/fused_benchmark.json")
+    p.add_argument("--library", help="absolute path to scalar/vector build libhierarchical_ep.so")
     p.add_argument("--dispatch-aiv", type=int, choices=(1, 2, 4, 8, 16), default=1)
     p.add_argument("--combine-aiv", type=int, choices=(1, 2, 4, 8, 16), default=1)
     p.add_argument("--no-reuse-counts", action="store_true", help="re-exchange Combine counts for a matched baseline")
@@ -94,7 +95,7 @@ def main():
     for policy in ("direct", "multipath", "multipath", "direct"):
         ep = HierarchicalEP(args.tokens, args.width, args.topk,
             [r//args.group_size for r in range(world)], [r//args.ranks_per_node for r in range(world)],
-            dies=dies, max_paths=args.max_paths, enable_l1=args.enable_l1, manifest=args.manifest,
+            dies=dies, library=args.library, max_paths=args.max_paths, enable_l1=args.enable_l1, manifest=args.manifest,
             dispatch_dtype=dtype, combine_dtype=torch.bfloat16, direct_only=policy == "direct", dispatch_aiv=args.dispatch_aiv,
             combine_aiv=args.combine_aiv, reuse_counts=not args.no_reuse_counts)
         output = torch.empty((ep.capacity, args.width), dtype=torch.uint8 if scale is not None else dtype, device="npu")

@@ -1,3 +1,6 @@
+#ifndef HEP_VECTOR_PAYLOAD
+#define HEP_VECTOR_PAYLOAD 1
+#endif
 #include "api.h"
 #include "device.h"
 #include "channel_protocol.h"
@@ -681,6 +684,7 @@ struct Runtime {
         }
         std::printf("HEP_REGISTER_PASS rank=%u kernels=3 die=%u shared_mapping_stable=1 command_variables=%u notify_slots_used=%u address_error_mask=%u static_profiles=1 ordered_mmio=1 self_copy=ccu_grouped self_overlap=1\n",
             c.rank,die,variablesCount,hep::channel::SlotsUsed,unsigned(hep::channel::AddressAndErrorMask));
+        std::printf("HEP_PAYLOAD_PROFILE rank=%u impl=%s tile_elements=1024 copy_tile_bytes=8192 double_buffer=%u planner_ub_offset=32768 phase_barriers=retained\n",c.rank,HEP_VECTOR_PAYLOAD?"vector":"scalar",unsigned(HEP_VECTOR_PAYLOAD));
         std::printf("HEP_EXECUTION_PROFILE rank=%u mode=fused aiv_launches=1 ccu_launches=1 runtime_hccl_calls=0 planning_stages=1 configurable_aiv=1 count_reuse_available=1 node_global_target_planner=1\n",c.rank);
         std::fflush(stdout);
     }
@@ -702,6 +706,7 @@ extern "C" int hep_create_v2(uint32_t rank,uint32_t world,uint32_t tokens,uint32
     uint32_t topk,uint32_t capacity,const uint32_t* groups,const uint32_t* nodes,const uint32_t* dies,
     uint32_t maxPaths,uint32_t l1,const char* manifest,const void* root,const void* metadataRoot,uint32_t dispatchType,uint32_t combineType,void** handle) {
     API_BEGIN
+    Require(hep_payload_implementation()==HEP_VECTOR_PAYLOAD,"host/device payload build mismatch; check LD_LIBRARY_PATH and use separate processes");
     Require(handle&&groups&&nodes&&dies&&root&&metadataRoot,"null create argument"); *handle=nullptr;
     Require(world>=2&&rank<world&&tokens>0&&width>0&&topk>0&&capacity>0&&maxPaths>0,"invalid dimensions");
     Require(uint64_t(world)*world+2ULL*world<=UINT32_MAX,"resource index overflow");

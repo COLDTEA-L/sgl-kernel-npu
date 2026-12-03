@@ -1,5 +1,7 @@
 # A5 分层多路径 EP：融合 Dispatch / Combine
 
+本分支 `feature/aiv-payload-pipeline` 新增 AIV 批量搬运与向量归并流水，验证入口见 [PAYLOAD_PIPELINE_VALIDATION.md](PAYLOAD_PIPELINE_VALIDATION.md)。默认构建 vector，`HEP_PAYLOAD_IMPL=scalar` 保留同分支对照；CCU 多路径和 IO die 转发不变。当前仅编译/CPU 验证，上卡正确性和收益待测。
+
 本目录提供两个独立算子入口 `dispatch`、`combine`。每个入口调用 **1 个融合 AIV kernel + 1 个聚合 CCU kernel**；Host 不再逐 peer 提交，不再在运行阶段调用 HCCL AllGather。Dispatch 的 CCU 执行两轮计数交换和两轮 payload 传输；Combine 默认复用 Dispatch 计数，只保留一轮紧凑控制交换和两轮 payload 传输。HCCL 仍用于初始化 communicator、目录和固定地址交换。
 
 目标 dtype 是 **MXFP8 E4M3FN + E8M0 scale 的 Dispatch / BF16 Combine**，另覆盖 BF16/BF16。FP32 C/Python 接口保留，但不作为默认硬件验收项目。CANN **9.3.0 / yuanwen_dsk** 是上机验证环境；构建脚本没有 9.2.0 版本锁。必须用运行容器自身的头文件和库原地重编译。
@@ -59,7 +61,7 @@ helper 使用最终目标地址的 EID Write，不分配应用层 relay payload 
 
 本版选择每 rank 重算本节点的小计划，避免新增 leader 计划广播与屏障。没有实现“仅节点 rank 0 计算后把计划分发给其余卡”。同节点各 rank 使用相同矩阵、路径目录和确定性顺序，因此得到一致的节点资源分配。
 
-本轮加入计数复用及多核 Pack/Expand/归并。core 0 准备路由描述符、计数和归并索引，数据工作按互不重叠的 512B 输出区间分给全部 blocks；归并保持固定贡献顺序，不用浮点原子操作。描述符准备与 planning 仍为单核，复制和归并仍有标量循环；两个阶段仍有明确边界，没有 token tile 流水或通信与专家 GEMM 的重叠。**不能根据两次启动声称已经复现模拟器约 18% 的收益。** 应先测 direct-only 对 multipath，再与生产算子做同 dtype、同路由、同计时范围对照。
+本轮加入计数复用及多核 Pack/Expand/归并。core 0 准备路由描述符、计数和归并索引，数据工作按互不重叠的 512B 输出区间分给全部 blocks；归并保持固定贡献顺序，不用浮点原子操作。描述符准备与 planning 仍为单核。默认 vector 数据路径采用 MTE 批量复制、fanout 源块复用、1024 元素向量归并以及输入/输出双缓冲；scalar 构建保留旧逐字节/逐元素处理作对照。阶段间仍有明确边界，尚无分块 CCU 传输与打包/归并重叠，也没有与专家 GEMM 的重叠。**不能根据两次启动声称已经复现模拟器约 18% 的收益。** 应先测 direct-only 对 multipath，再与生产算子做同 dtype、同路由、同计时范围对照。
 
 Python 适配器为处理 torch_npu host task queue，会同步 producer 并分配输出，适合正确性验证。`benchmark_fused.py` 预分配并直接调用 C API，分别报告 ACL event 与 Host enqueue+等待时间；不把初始化、量化或假专家计算算进通信微基准。真实模型性能仍需要计入这些部分。
 

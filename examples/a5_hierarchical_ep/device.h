@@ -30,3 +30,6 @@ extern "C" void hep_init_launch(void*, hep::Device);
 extern "C" void hep_matrix_launch(void*, hep::Device, uint64_t);
 
 extern "C" void hep_mailbox_probe_launch(void*, hep::Device, uint32_t);
+
+// Host-side identity of the loaded device library (no NPU execution).
+extern "C" uint32_t hep_payload_implementation();

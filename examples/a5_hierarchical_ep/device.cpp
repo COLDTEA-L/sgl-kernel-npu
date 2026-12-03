@@ -5,6 +5,12 @@
 #define HEP_LOCAL __ubuf__
 #include "device.h"
 #include "parallel.h"
+#ifndef HEP_VECTOR_PAYLOAD
+#define HEP_VECTOR_PAYLOAD 1
+#endif
+#if HEP_VECTOR_PAYLOAD
+#include "payload_pipeline.h"
+#endif
 #include "self_copy_plan.h"
 __aicore__ inline uint64_t HepPlanClock() {
     // Diagnostic boundaries drain pending pipes; reported intervals include
@@ -151,8 +157,8 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
     if(trace) trace->phase=m.state->phase;
     const auto beforeBytes=m.state->relayBytes,beforeFlows=m.state->relayFlows;
     // Reserved per-core UB slice, used only by scalar planner on core 0.
-    // Pack/merge currently use GM and no UB; keep this range reserved if those
-    // kernels gain vector buffers. No TPipe setup or extra launch per phase.
+    // Payload engines use UB below 32768 and drain before every phase barrier.
+    // No TPipe setup or extra launch per phase.
     constexpr uint32_t plannerUbOffset=32768;
     static_assert(plannerUbOffset+sizeof(hep::FastWork)<=65536,"planner UB reservation");
     AscendC::LocalTensor<uint64_t> plannerUb(AscendC::TPosition::VECCALC,
@@ -205,6 +211,11 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
     ++Metrics(d)->payloadRounds;
     return true;
 }
+#if HEP_VECTOR_PAYLOAD
+#define HEP_PAYLOAD(name) hep::Pipeline##name
+#else
+#define HEP_PAYLOAD(name) hep::name
+#endif
 [[bisheng::core_ratio(0,1)]] __global__ __aicore__ void DispatchKernel(hep::Device d,hep::DispatchArgs a,uint64_t epoch) {
     const auto core=get_block_idx(),cores=get_block_num();
     Flush(d.arena);auto m=GetMemory(d);auto w=GetWork(d);
@@ -215,7 +226,7 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
             reinterpret_cast<__gm__ int32_t*>(a.experts),reinterpret_cast<__gm__ float*>(a.weights),a.scales!=0);
     }
     Barrier(d);if(m.state->error==hep::DeviceTimeout) return;
-    hep::CopyDispatch(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.hidden),
+    HEP_PAYLOAD(CopyDispatch)(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.hidden),
         reinterpret_cast<__gm__ uint8_t*>(a.scales),core,cores);
     Barrier(d);
     if(core==0) {
@@ -223,7 +234,7 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
         if(Exchange(d,epoch,0)) hep::PrepareFanout(d.config,m,w);
     }
     Barrier(d);if(m.state->error==hep::DeviceTimeout) return;
-    hep::CopyFanout(d.config,m,w,core,cores);
+    HEP_PAYLOAD(CopyFanout)(d.config,m,w,core,cores);
     Barrier(d);
     if(core==0) {
         hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
@@ -234,8 +245,8 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
         }
     }
     Barrier(d);if(m.state->error==hep::DeviceTimeout) return;
-    hep::CopyExpertPart(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.output),hep::DispatchBytes(d.config),0,core,cores);
-    hep::CopyExpertPart(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.outputScales),hep::ScaleBytes(d.config),hep::DispatchBytes(d.config),core,cores);
+    HEP_PAYLOAD(CopyExpertPart)(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.output),hep::DispatchBytes(d.config),0,core,cores);
+    HEP_PAYLOAD(CopyExpertPart)(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.outputScales),hep::ScaleBytes(d.config),hep::DispatchBytes(d.config),core,cores);
     Barrier(d);
 }
 [[bisheng::core_ratio(0,1)]] __global__ __aicore__ void CombineKernel(hep::Device d,hep::CombineArgs a,uint64_t epoch) {
@@ -246,21 +257,21 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
         hep::PrepareReduction(d.config,m,w,false);
     }
     Barrier(d);if(m.state->error==hep::DeviceTimeout) return;
-    hep::ReduceWire(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.input),a.weighted!=0,false,core,cores);
+    HEP_PAYLOAD(ReduceWire)(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.input),a.weighted!=0,false,core,cores);
     Barrier(d);
     if(core==0) {
         hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
         if(Exchange(d,epoch,dispatchEpoch)) hep::PrepareReduction(d.config,m,w,true);
     }
     Barrier(d);if(m.state->error==hep::DeviceTimeout) return;
-    hep::ReduceWire(d.config,m,w,nullptr,false,true,core,cores);
+    HEP_PAYLOAD(ReduceWire)(d.config,m,w,nullptr,false,true,core,cores);
     Barrier(d);
     if(core==0) {
         hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
         if(Exchange(d,epoch,dispatchEpoch)) hep::PrepareFinal(d.config,m,w);
     }
     Barrier(d);if(m.state->error==hep::DeviceTimeout) return;
-    hep::ReduceFinal(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.output),core,cores);
+    HEP_PAYLOAD(ReduceFinal)(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.output),core,cores);
     Barrier(d);
 }
 
@@ -316,3 +327,5 @@ extern "C" void hep_combine_fused_launch(void* stream,hep::Device d,hep::Combine
 extern "C" void hep_mailbox_probe_launch(void* stream,hep::Device d,uint32_t rounds) {
     MailboxProbeKernel<<<1,nullptr,stream>>>(d,rounds);
 }
+
+extern "C" uint32_t hep_payload_implementation() { return HEP_VECTOR_PAYLOAD; }
