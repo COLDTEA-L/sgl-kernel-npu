@@ -19,6 +19,10 @@ def fixture(rank, world, tokens, width, topk, epoch, mode):
     routes = (rank*3 + t + k//2 + epoch) % world
     if mode == "hot":
         routes = torch.zeros_like(routes)
+    elif mode == "pair":
+        # Only 0 -> 1 is remote. Other ranks have self work, leaving helper
+        # edges idle. Combine returns the same records on 1 -> 0.
+        routes = torch.full_like(routes, 1 if rank == 0 else rank)
     elif mode == "local":
         routes = torch.full_like(routes, rank)
     experts = (k % 3).expand(tokens, topk).clone().int()
@@ -66,7 +70,7 @@ def main():
     p.add_argument("--width", type=int, default=128)
     p.add_argument("--topk", type=int, default=6)
     p.add_argument("--iterations", type=int, default=6)
-    p.add_argument("--pattern", choices=("cycle", "spread", "hot", "local"), default="cycle")
+    p.add_argument("--pattern", choices=("cycle", "spread", "hot", "local", "pair"), default="cycle")
     p.add_argument("--dispatch-aiv", type=int, choices=(1, 2, 4, 8, 16), default=1)
     p.add_argument("--combine-aiv", type=int, choices=(1, 2, 4, 8, 16), default=1)
     p.add_argument("--mailbox-probe-rounds", type=int, default=0, help="1..64 local handshakes, then exit; no Dispatch")
@@ -77,6 +81,7 @@ def main():
     p.add_argument("--manifest")
     p.add_argument("--max-paths", type=int, default=8)
     p.add_argument("--require-multipath", action="store_true")
+    p.add_argument("--require-no-alternate", action="store_true", help="planner still runs, but both directions must publish zero alternate bytes")
     p.add_argument("--require-no-l1", action="store_true", help="assert no optional L1 payload in either planned stage")
     p.add_argument("--background-bytes", type=int, default=0)
     p.add_argument("--inject", choices=("invalid_rank", "capacity", "combine_background"))
@@ -87,6 +92,10 @@ def main():
     args = p.parse_args()
     if not 0 <= args.mailbox_probe_rounds <= 64 or (args.mailbox_probe_rounds and args.inject):
         p.error("mailbox probe requires 1..64 rounds and no error injection")
+    if args.require_no_alternate and args.require_multipath:
+        p.error("cannot require both zero and nonzero alternate payload")
+    if args.pattern == "pair" and int(os.environ["WORLD_SIZE"]) < 2:
+        p.error("pair pattern requires at least two ranks")
     if args.direct_only and args.require_multipath:
         p.error("direct-only cannot require multipath")
     if args.prequantized and args.dispatch_dtype != "mxfp8":
@@ -250,6 +259,8 @@ def main():
     dist.all_reduce(total)
     if args.require_multipath and (total == 0).any():
         raise AssertionError("a direction selected no alternate payload; this is NOT a two-direction multipath pass")
+    if args.require_no_alternate:
+        assert (total == 0).all(), "expected both directions to remain direct after planning"
     ep.close()
     dist.barrier()
     if rank == 0:

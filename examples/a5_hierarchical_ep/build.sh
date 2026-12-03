@@ -11,6 +11,8 @@ g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_channel_protocol.cc
 "${output_dir}/test_channel_protocol"
 g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_global_plan.cc" -o "${output_dir}/test_global_plan"
 "${output_dir}/test_global_plan"
+g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_helper_plan.cc" -o "${output_dir}/test_helper_plan"
+"${output_dir}/test_helper_plan"
 g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_fast_plan.cc" -o "${output_dir}/test_fast_plan"
 "${output_dir}/test_fast_plan"
 g++ -std=c++17 -O2 -Wall -Wextra -Werror -DHEP_TEST_COMPACT_PLAN "${source_dir}/test_core.cc" -o "${output_dir}/test_compact_dispatch"

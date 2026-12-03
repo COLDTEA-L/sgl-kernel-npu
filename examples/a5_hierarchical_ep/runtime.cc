@@ -593,10 +593,12 @@ struct Runtime {
         const char* wide=std::getenv("HEP_COMPACT64_PLANNER");
         if(wide && std::strcmp(wide,"1")==0) compact.narrow=0;
         Upload(device.layout.fastTopology,&compact,sizeof(compact));
-        std::printf("HEP_PLANNER_PROFILE rank=%u compact_l1=%u node_ranks=%u ub_bytes=%zu solver=%s reference_requested=%u profile_ticks=%u\n",
-            c.rank,compact.enabled,compact.count,sizeof(hep::FastWork),
+        // A rejected compact catalog is empty by design; it is not the node size.
+        const auto localRanks=uint32_t(std::count(nodes.begin(),nodes.end(),nodes[c.rank]));
+        std::printf("HEP_PLANNER_PROFILE rank=%u compact_l1=%u node_ranks=%u ub_bytes=%zu solver=%s reference_requested=%u profile_ticks=%u compact_cached_ranks=%u\n",
+            c.rank,compact.enabled,localRanks,sizeof(hep::FastWork),
             !compact.enabled?"reference":compact.narrow?"register_waterfill32":"sorted_waterfill64",
-            unsigned(reference && std::strcmp(reference,"1")==0),device.profilePlan);
+            unsigned(reference && std::strcmp(reference,"1")==0),device.profilePlan,compact.count);
         std::vector<ChannelHandle> channels(descriptions.size());
         std::printf("HEP_CHANNEL_ACQUIRE rank=%u channels=%zu\n",c.rank,channels.size());
         std::fflush(stdout);

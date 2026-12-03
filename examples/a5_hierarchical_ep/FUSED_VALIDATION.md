@@ -254,9 +254,11 @@ python3 prepare_manifest.py --devices 0,1,2,3,4,5,6,7 --dies "$DIE_MAP" \
 
 timeout --kill-after=10s 900s torchrun --standalone --nproc_per_node=8 test_distributed.py \
   --group-size 8 --dies "$DIE_MAP" --manifest logs/topology_ep8/peer_plan.tsv \
-  --require-multipath --iterations 100 --tokens 8 --width 5120 \
+  --pattern pair --require-multipath --require-no-l1 --iterations 100 --tokens 8 --width 5120 \
   --dispatch-dtype mxfp8 --combine-dtype bf16
 ```
+
+本命令使用 `pair`：仅源rank0的token发往rank1，其他rank仅self工作，使helper两跳有空闲链路；Combine方向为1→0。默认cycle/tokens=8不适合作为helper必须分流的测试，原因见第4c节。
 
 需要正确数值、实际 alternate_flows>0；`dispatch_plan` 和 `combine_plan` 中观察 kind=1 的合法 helper、非零 alternate_bytes。不要求每轮都有分流（local 模式没有必要）；但必须保存两个方向各自的选择证据。`debug_plan()` 在 Combine 结束后返回阶段 1 的计划快照，不会被直接返回阶段覆盖。
 
@@ -314,6 +316,39 @@ hot 性能用第 6 步命令加 `--pattern hot --tokens 256`，保留 `--enable-
 无背景、仅一个共享 L1 TX/RX、七条等量 hot 流的 CPU 模型中，新版每流分出 1/8、本机峰值下降 12.5%；该值只解释模型回归，不能作为硬件吞吐或端到端收益指标。大背景下允许全部 direct。`plan_calls=1` 表示执行过评估，不等于接受了分流。
 
 完成正确性后执行第 6/6a，先以 spread 为主。保留原始样本及模型指标；若模型下降而实测无收益，检查实际聚合端点带宽、AIV 数据处理/规划和同步开销，不为获得正数修改端口容量。`benchmark_fused.py` 的 `node_plans` 是最终 Combine 的模型快照；两个方向分别用功能测试的 `dispatch_metrics/combine_metrics` 验证。新增 `combine_direct_bytes/combine_alternate_bytes`，避免把 direct 基线的 `alternate_flows=0` 误读为“没有 direct 数据”。
+
+### 4c. helper零分流：区分负载与planner回退
+
+现场报告b687160的helper用例零分流，L1正常。服务器CPU按第4节旧命令的 `world=8/group-size=8/tokens=8/topk=6` 复现：
+
+- spread：每个源rank的8个token各命中3个不同目的rank，循环后每条非self直连边恰好3条记录；56条边都处于相同峰值。helper需要两条已有L0边，不能用相同容量减少全机最大值。任何正分流还会增加总L0链路字节。
+- hot：7条入rank0的边（Combine为7条出rank0）都等量，helper最终仍占用其中一条，峰值无法严格下降。
+- local：没有跨卡payload。
+
+因此这组cycle负载合法选择direct，不能同时要求helper分流。L1候选占用另一组TX/RX资源，能够分流并不与上述结论矛盾。这里是当前资源模型下的结论，不假设未知物理端口有额外带宽。
+
+CPU对比5b3ce60与b687160，同拓扑/流量下输出一致：tokens=8的spread/hot/local都零helper；tokens=4的spread可分流；新增pair用例在Dispatch和Combine都可分流。完整helper目录正确禁用compact，`PlanConfigured`与reference的统计和choices逐项相同。现场已更正：历史1088条分流来自 **4f3cadc**，不是5b3ce60。4f3cadc本组首副本放在第一个命中的专家rank，后来27a5f75改为留在源rank。因此相同tokens/pattern命令进入多路径阶段的矩阵不同：旧spread每个primary只向后两个rank各发8条，只有16条非self边有流量，剩余边可供helper使用；当前spread每条非self边都发3条。历史1088=34个spread轮次×16条分流×2方向。已在服务器Docker分别编译4f3cadc与当前core，对相同helper目录进行交叉复现：
+
+| 多路径阶段布局 | 4f3cadc planner | 当前planner |
+| --- | ---: | ---: |
+| first-expert首副本 | Dispatch544 + Combine544 | Dispatch544 + Combine544 |
+| source首副本 | 0 + 0 | 0 + 0 |
+
+这直接复现历史1088，说明此用例变化来自首副本布局，不能当作compact回归的证据。CPU回归新增 `HELPER_LAYOUT_HISTORY_PASS`。
+
+`node_ranks=0`在旧日志中来自compact拓扑被拒绝时返回空结构，**不是物理节点识别为0卡**。本版日志按真实nodes配置打印node_ranks=8，另列 `compact_cached_ranks=0` 表示未建立快速路径缓存。reference不依赖该缓存。
+
+注意：单凭before==after，只能说明此次规划没有接受改进，不能证明一般图不存在更优解。本用例“不可能严格降低”的判断还依赖上面的均匀边负载/目的端切面与等容量模型。
+
+**补跑步骤：**
+
+1. 第1步编译，新增 `HELPER_FALLBACK_PASS exact_reference=1 saturated_direct=1 pair_bidirectional=1`。这是CPU证据。
+2. 第4节helper命令已改为 `--pattern pair --require-multipath --require-no-l1`。先用iterations=6，随后100轮；分别跑MXFP8/BF16和BF16/BF16。不得加 `--enable-l1`，必须使用当前机器生成的合法manifest。
+3. 要求初始化 `HEP_PLANNER_PROFILE compact_l1=0 solver=reference`；数值正确，两个方向都有kind=1、非零alternate，且有正direct字节。pair在当前等容量完整目录模型中预计50/50，模型after为before的一半；保存两个方向的metrics/plan，不能仅报汇总条数。100轮、复用开时sequence=700。
+4. 负对照：同一helper命令改为 `--pattern cycle --iterations 6`，去掉 `--require-multipath`，追加 **`--require-no-alternate`**，保留tokens=8。要求数值正确、planner仍运行、两方向零分流，不把这一用例称为多路径成功。脚本会断言零分流。
+5. 都通过后继续第5步direct对照，再继续需要的第6步性能。4c是路径功能验证，不用pair替换真实负载的性能分布，不以构造有收益的流量掩盖实际负收益。
+
+如果pair仍为零，保存完整命令、实际SHA、manifest及其SHA、所有rank的 `HEP_PLANNER_PROFILE`、`dispatch_metrics/combine_metrics` 和实际发布计划。届时才继续检查目录缺失、拓扑回退和设备执行；不要通过强制选helper或放松全机峰值条件获得PASS。
 
 ## 5. 强制 direct 的同执行器正确性对照
 
