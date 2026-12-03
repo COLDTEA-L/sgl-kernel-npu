@@ -17,7 +17,7 @@ class HierarchicalEP:
     def __init__(self, tokens, width, topk, groups, nodes, dies=None, capacity=None,
                  max_paths=8, enable_l1=False, manifest=None, library=None,
                  dispatch_dtype=torch.float8_e4m3fn, combine_dtype=torch.bfloat16, direct_only=False,
-                 dispatch_aiv=1, combine_aiv=1, reuse_counts=True):
+                 dispatch_aiv=1, combine_aiv=1, reuse_counts=True, local_tokens=None):
         if not dist.is_initialized() or dist.get_backend() != "gloo":
             raise ValueError("initialize the Gloo control process group first")
         self.rank, self.world = dist.get_rank(), dist.get_world_size()
@@ -27,7 +27,11 @@ class HierarchicalEP:
             raise ValueError("dispatch supports FP32/BF16/MXFP8 E4M3FN; combine supports FP32/BF16")
         self.dispatch_dtype, self.combine_dtype = dispatch_dtype, combine_dtype
         self.expert_scales = None
-        self.tokens, self.width, self.topk = tokens, width, topk
+        self.token_bound = tokens
+        self.tokens = tokens if local_tokens is None else local_tokens
+        if not isinstance(self.tokens, int) or not 0 <= self.tokens <= tokens:
+            raise ValueError("local_tokens must be in [0, common tokens bound]")
+        self.width, self.topk = width, topk
         self.capacity = capacity or self.world * tokens * topk
         self.stream = torch.npu.current_stream()
         self.pending = []
@@ -58,6 +62,7 @@ class HierarchicalEP:
         self.lib.hep_execution_metrics_v3.argtypes = [p, p]
         self.lib.hep_plan_timing.argtypes = [p, p]
         self.lib.hep_configure.argtypes = [p, u, u, u]
+        self.lib.hep_set_local_tokens.argtypes = [p, u]
         dies = normalize_dies(dies, self.world)
         if any(len(v) != self.world for v in (groups, nodes, dies)):
             raise ValueError("topology arrays must have WORLD_SIZE entries")
@@ -78,6 +83,7 @@ class HierarchicalEP:
                     dtype_ids[dispatch_dtype], dtype_ids[combine_dtype], C.byref(self.handle)))
         self._check(self.lib.hep_set_direct_only(self.handle, int(direct_only)))
         self._check(self.lib.hep_configure(self.handle, dispatch_aiv, combine_aiv, int(reuse_counts)))
+        self._check(self.lib.hep_set_local_tokens(self.handle, self.tokens))
 
     def mailbox_probe(self, rounds=64):
         status = (C.c_uint64*8)()
@@ -127,8 +133,12 @@ class HierarchicalEP:
             if hidden.dtype != torch.float8_e4m3fn:
                 if hidden.dtype not in (torch.bfloat16, torch.float16, torch.float32) or dynamic_scale is not None:
                     raise ValueError("MX quantization requires floating input without preexisting scales")
-                hidden, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
-                    hidden, dst_type=torch.float8_e4m3fn, block_size=32, scale_alg=0)
+                if self.tokens:
+                    hidden, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
+                        hidden, dst_type=torch.float8_e4m3fn, block_size=32, scale_alg=0)
+                else:
+                    hidden = torch.empty((0,self.width),dtype=torch.uint8,device=self.device).view(self.dispatch_dtype)
+                    dynamic_scale = torch.empty((0,(self.width+63)//64,2),dtype=torch.uint8,device=self.device)
             if dynamic_scale is None:
                 raise ValueError("prequantized FP8 input requires E8M0 dynamic_scale")
             scale_dtype = getattr(torch, "float8_e8m0fnu", None)

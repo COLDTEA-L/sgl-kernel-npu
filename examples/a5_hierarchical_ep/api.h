@@ -53,6 +53,9 @@ int hep_set_direct_only(void* handle, uint32_t value);
 // Diagnostic after completion: plan_calls, metadata_rounds, payload_rounds,
 // plan_phase, relay_bytes[4], relay_flows[4]. Phases are 0..3 in execution order.
 int hep_execution_metrics(void* handle, uint64_t* twelve_words);
+// Local, before first Dispatch: 0 <= actual_tokens <= create.tokens.
+// All ranks retain the SAME create.tokens index/layout bound. No padding is sent.
+int hep_set_local_tokens(void* handle, uint32_t actual_tokens);
 // Collective, before first Dispatch. Every rank supplies the same options.
 // Supported AIV tiers: 1,2,4,8,16. Default: 1/1 and reuse_counts=1.
 int hep_configure(void* handle, uint32_t dispatch_aiv, uint32_t combine_aiv, uint32_t reuse_counts);

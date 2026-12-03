@@ -153,3 +153,5 @@ Planner开销隔离：矩阵入口新增 `--planner-ablation`，按 direct / pla
 已从用户确认的 f3long_mooncake_256 token路由恢复259组EP8/32/64逐专家记录矩阵，位于 `fixtures/f3long_mooncake_256/`。8卡直接使用 `steps_ep8.json`，按 `MATRIX_VALIDATION.md` 第3b节执行；无需实验机原始dump。来源、映射、SHA及模拟器逐元素核对结果随文件提供。
 
 生产 AllToAllV 基线和 HEP direct/multipath 的共同计时边界见 [VLLM_BASELINE_VALIDATION.md](VLLM_BASELINE_VALIDATION.md)。新增脚本直接调用安装的 vLLM Ascend token dispatcher；HEP 对照包含量化、专家排序和逆排序，不与旧预量化 C API benchmark 混算收益。
+
+完整 Dispatch + Combine 的 f3long 真实 token 路由回放（非通信微基准）：见 [REAL_MOE_VALIDATION.md](REAL_MOE_VALIDATION.md)，第 1 步编译/审计，第 2 步 EP8 冒烟，第 3 步全量性能，第 4 步汇总。

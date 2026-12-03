@@ -15,6 +15,7 @@ struct Device {
     uint32_t forceDirectAfterPlan = 0; // matrix diagnostic only
     uint32_t dispatchCores = 1, combineCores = 1, reuseCounts = 1;
     uint32_t profilePlan = 0;
+    uint32_t localTokens = 0; // actual local input; config.tokens remains the common index bound
 };
 struct WaitTrace {
     uint64_t phase, expected, done, command, progress, seenEpoch, polls;

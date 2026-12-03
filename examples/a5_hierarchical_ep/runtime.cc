@@ -715,6 +715,7 @@ extern "C" int hep_create_v2(uint32_t rank,uint32_t world,uint32_t tokens,uint32
     Require(dispatchType<=hep::Fp8E4m3 && combineType<=hep::Bf16,"unsupported dispatch/combine dtype");
     auto runtime=std::make_unique<Runtime>(); auto& r=*runtime;
     r.device.config={rank,world,tokens,width,topk,capacity,maxPaths,world*world+2*world,dispatchType,combineType};
+    r.device.localTokens=tokens;
     if(const char* value=std::getenv("HEP_DEBUG_WAIT_POLLS")) {
         const std::string text=value;size_t used=0;
         Require(!text.empty()&&text[0]!='-',"invalid HEP_DEBUG_WAIT_POLLS");
@@ -762,13 +763,14 @@ extern "C" int hep_create_v2(uint32_t rank,uint32_t world,uint32_t tokens,uint32
 extern "C" int hep_dispatch_v2(void* handle,void* stream,const void* hidden,const void* ranks,
     const void* experts,const void* weights,const void* background,void* output,void* ids,void* count,const void* scales,void* outputScales) {
     API_BEGIN
-    Require(handle&&hidden&&ranks&&experts&&weights&&output&&ids&&count,"null dispatch argument");
+    Require(handle&&output&&ids&&count,"null dispatch output argument");
     auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);r.Bind(stream);
     Require(!r.probeOnly,"mailbox probe consumes this handle; close it and create a fresh runtime");
     Require(!r.dispatched,"combine must consume the previous dispatch before reuse");
     Require(!r.matrixMode,"matrix handles cannot run MoE dispatch");
+    Require(!r.device.localTokens||(hidden&&ranks&&experts&&weights),"null nonempty dispatch input");
     const bool mx=r.device.config.dispatchType==hep::Fp8E4m3;
-    Require(mx?(scales&&outputScales):(!scales&&!outputScales),"MX dispatch requires both input/output scales; unquantized dispatch requires neither");
+    Require(mx?((scales||!r.device.localTokens)&&outputScales):(!scales&&!outputScales),"MX dispatch requires both input/output scales; unquantized dispatch requires neither");
     const hep::DispatchArgs args{reinterpret_cast<uint64_t>(hidden),reinterpret_cast<uint64_t>(ranks),
         reinterpret_cast<uint64_t>(experts),reinterpret_cast<uint64_t>(weights),reinterpret_cast<uint64_t>(background),
         reinterpret_cast<uint64_t>(output),reinterpret_cast<uint64_t>(ids),reinterpret_cast<uint64_t>(count),
@@ -783,9 +785,10 @@ extern "C" int hep_dispatch_v2(void* handle,void* stream,const void* hidden,cons
 extern "C" int hep_combine(void* handle,void* stream,const void* output,const void* background,
     uint32_t weighted,void* combined) {
     API_BEGIN
-    Require(handle&&output&&combined,"null combine argument");
+    Require(handle&&output,"null combine input argument");
     auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);r.Bind(stream);
     Require(r.dispatched,"combine requires this runtime's current dispatch");
+    Require(combined||!r.device.localTokens,"null nonempty combine output");
     const hep::CombineArgs args{reinterpret_cast<uint64_t>(output),reinterpret_cast<uint64_t>(background),
         reinterpret_cast<uint64_t>(combined),weighted};
     const uint64_t steps=r.device.reuseCounts?3:4;
@@ -1051,5 +1054,17 @@ extern "C" int hep_mailbox_probe(void* handle,void* stream,uint32_t rounds,uint6
     // waiting on a possibly blocked CCU, and fills the same status ABI.
     if(hep_synchronize(handle,status)) return -1;
     Require(status[3]==rounds&&status[7]==rounds,"incomplete mailbox probe");
+    API_END
+}
+
+extern "C" int hep_set_local_tokens(void* handle,uint32_t tokens) {
+    API_BEGIN
+    Require(handle,"null local tokens handle");
+    auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);
+    Require(!r.sequence&&!r.dispatched&&!r.matrixMode&&!r.probeOnly,"set local tokens before first MoE dispatch");
+    Require(tokens<=r.device.config.tokens,"local tokens exceed common allocation bound");
+    r.device.localTokens=tokens;
+    std::printf("HEP_LOCAL_TOKENS rank=%u actual=%u bound=%u\n",r.device.config.rank,tokens,r.device.config.tokens);
+    std::fflush(stdout);
     API_END
 }

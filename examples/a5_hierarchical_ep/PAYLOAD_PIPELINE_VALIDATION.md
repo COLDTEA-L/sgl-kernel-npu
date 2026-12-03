@@ -182,3 +182,5 @@ claimed by these CPU/build results.
 
 Server-side logs are retained under
 `/home/liuyuanwen/profiling/aiv-payload-pipeline-validation-20261203/`.
+
+For complete Dispatch/Combine on the real f3long workload (unequal/zero local tokens), follow [REAL_MOE_VALIDATION.md](REAL_MOE_VALIDATION.md) steps 1–4. Its archive preserves token co-routing and audits against the recovered matrices; it does not invoke the raw matrix microbenchmark.

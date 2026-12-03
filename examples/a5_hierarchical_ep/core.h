@@ -166,7 +166,7 @@ HEP_FN void PackDispatch(Config c, Memory m, HEP_GM const void* hidden,
     m.state->error = 0; m.state->experts = 0; m.state->phase = DispatchPrimary;
     BeginPack(c, m);
     const uint64_t stride = Stride(c);
-    if (ScaleBytes(c) && !scales) { m.state->error = BadRoute; return; }
+    if (c.tokens && ScaleBytes(c) && !scales) { m.state->error = BadRoute; return; }
     for (uint64_t i = 0; i < uint64_t(c.tokens) * c.topk; ++i) {
         if (ranks[i] < 0 || uint32_t(ranks[i]) >= c.world || experts[i] < 0 ||
             !(weights[i] <= 3.402823466e38F && weights[i] >= -3.402823466e38F)) {

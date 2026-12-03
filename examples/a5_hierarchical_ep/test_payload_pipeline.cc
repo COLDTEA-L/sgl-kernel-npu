@@ -69,6 +69,11 @@ int main() {
         ParallelCase(16,8,64,hep::Fp8E4m3,8,false);
         ParallelCase(64,8,33,hep::Bf16,8,false);
         ParallelCase(128,8,33,hep::Bf16,8,false);
+        for(uint32_t ep:{8U,32U,64U,128U}) for(uint32_t dtype:{hep::Bf16,hep::Fp8E4m3})
+            ParallelCase(ep,8,65,dtype,4,false,true,true);
+        for(uint32_t dtype:{hep::Bf16,hep::Fp8E4m3})
+            ParallelCase(8,8,65,dtype,4,false,true,2);
+        std::puts("RAGGED_MOE_CPU_PASS zero/nonuniform local inputs; common remote token index");
         std::puts("PAYLOAD_PIPELINE_CPU_PASS (schedule/numerics only; no device DMA or vector execution)");
         return 0;
     } catch(const std::exception& e) {std::fprintf(stderr,"PAYLOAD_PIPELINE_FAIL %s\n",e.what());return 1;}

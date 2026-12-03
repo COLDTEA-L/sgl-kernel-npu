@@ -51,6 +51,8 @@ def main():
     p.add_argument("--dispatch-aiv", type=int, choices=(1, 2, 4, 8, 16), default=1)
     p.add_argument("--combine-aiv", type=int, choices=(1, 2, 4, 8, 16), default=1)
     p.add_argument("--no-reuse-counts", action="store_true", help="re-exchange Combine counts for a matched baseline")
+    p.add_argument("--route-archive", help="lossless f3long token archive for FULL Dispatch/Combine")
+    p.add_argument("--route-step", type=int, default=0, help="zero-based call index in archive, not raw call ID")
     add_die_arguments(p)
     args = p.parse_args()
     if min(args.tokens, args.width, args.topk, args.group_size, args.ranks_per_node, args.iterations) <= 0 or min(args.warmup, args.background_bytes) < 0:
@@ -59,6 +61,22 @@ def main():
     dist.init_process_group("gloo")
     rank, world = dist.get_rank(), dist.get_world_size()
     dies = resolve_dies(args.die, args.dies, world)
+    replay=None;local_tokens=args.tokens;token_bound=args.tokens;capacity=None
+    if args.route_archive:
+        from real_moe_routes import load_step, sha256
+        from real_moe_validation import input_inventory, check_dispatch, expected_combine, check_combine
+        if args.topk!=6: p.error("captured routes require topk=6")
+        replay=load_step(args.route_archive,args.route_step,world,args.group_size)
+        local_tokens=replay['local_tokens'][rank];token_bound=replay['token_bound'];capacity=replay['capacity']
+        args.pattern='f3long_real_routes'
+        args.tokens=None  # actual rank counts are in workload.local_tokens; never padded
+        from real_moe_suite import build_identity
+        identity=dict(replay['identity'],archive_sha256=sha256(args.route_archive),capacity=capacity,token_bound=token_bound,
+                      build_identity=build_identity(args.library or Path(__file__).parent/'build/libhierarchical_ep.so'),
+                      torch_version=torch.__version__,torch_npu_version=torch_npu.__version__)
+        identities=[None]*world;dist.all_gather_object(identities,identity)
+        if any(v!=identity for v in identities):raise RuntimeError("ranks loaded different real routes")
+        print("HEP_REAL_MOE_INPUT",json.dumps(dict(rank=rank,local_tokens=local_tokens,workload=identity)),flush=True)
     acl = C.CDLL("libascendcl.so", mode=C.RTLD_GLOBAL)
     ptr, uint = C.c_void_p, C.c_uint32
     acl.aclrtCreateEventWithFlag.argtypes = [C.POINTER(ptr), uint]
@@ -79,23 +97,35 @@ def main():
     events = [ptr(), ptr(), ptr()]
     for event in events:
         check(acl.aclrtCreateEventWithFlag(C.byref(event), 8))  # ACL_EVENT_TIME_LINE
-    x, routes, experts, weights = fixture(rank, world, args.tokens, args.width, args.topk, 0, args.pattern)
+    x, routes, experts, weights = fixture(rank, world, local_tokens, args.width, args.topk, 0, args.pattern)
+    if replay:
+        routes=torch.tensor(replay['routes'][rank],dtype=torch.int32).reshape(local_tokens,args.topk)
+        experts=torch.tensor(replay['experts'][rank],dtype=torch.int32).reshape(local_tokens,args.topk)
+        expected=expected_combine(replay,rank,world,weights)
     x = x.to(torch.bfloat16).npu()
     scale = None
     dtype = torch.bfloat16
     if args.dispatch_dtype == "mxfp8":
         dtype = torch.float8_e4m3fn
-        x, scale = torch_npu.npu_dynamic_mx_quant(x, dst_type=dtype, block_size=32, scale_alg=0)
-        scale = scale.view(torch.uint8).reshape(args.tokens, -1)
+        if local_tokens:
+            x, scale = torch_npu.npu_dynamic_mx_quant(x, dst_type=dtype, block_size=32, scale_alg=0)
+            scale = scale.view(torch.uint8).reshape(local_tokens, (args.width+63)//64*2)
+        else:
+            # Empty means zero rows, not one fabricated token for quantization.
+            x=torch.empty((0,args.width),dtype=torch.uint8,device="npu").view(dtype)
+            scale=torch.empty((0,(args.width+63)//64*2),dtype=torch.uint8,device="npu")
     routes, experts, weights = routes.npu(), experts.npu(), weights.npu()
     background = torch.tensor([args.background_bytes]*2, dtype=torch.int64, device="npu")
+    if replay:
+        source_hashes=[None]*world
+        dist.all_gather_object(source_hashes,input_inventory(x,scale))
     runs = []
     # ABBA order reduces sensitivity to warming/drift. These are fresh contexts;
     # there is no dynamic policy mutation while a CCU program is in flight.
     for policy in ("direct", "multipath", "multipath", "direct"):
-        ep = HierarchicalEP(args.tokens, args.width, args.topk,
+        ep = HierarchicalEP(token_bound, args.width, args.topk,
             [r//args.group_size for r in range(world)], [r//args.ranks_per_node for r in range(world)],
-            dies=dies, library=args.library, max_paths=args.max_paths, enable_l1=args.enable_l1, manifest=args.manifest,
+            dies=dies, library=args.library, capacity=capacity, local_tokens=local_tokens, max_paths=args.max_paths, enable_l1=args.enable_l1, manifest=args.manifest,
             dispatch_dtype=dtype, combine_dtype=torch.bfloat16, direct_only=policy == "direct", dispatch_aiv=args.dispatch_aiv,
             combine_aiv=args.combine_aiv, reuse_counts=not args.no_reuse_counts)
         output = torch.empty((ep.capacity, args.width), dtype=torch.uint8 if scale is not None else dtype, device="npu")
@@ -103,21 +133,31 @@ def main():
         count = torch.empty(1, dtype=torch.int64, device="npu")
         output_scale = torch.empty((ep.capacity, (args.width+63)//64*2), dtype=torch.uint8, device="npu") if scale is not None else None
         # Synthetic expert results isolate communication/packing/reduction cost.
-        # A real GMM is deliberately not part of this microbenchmark.
+        # GMM is excluded; full Dispatch/Combine data processing is included.
         expert_output = torch.ones((ep.capacity, args.width), dtype=torch.bfloat16, device="npu")
-        combined = torch.empty((args.tokens, args.width), dtype=torch.bfloat16, device="npu")
+        combined = torch.empty((local_tokens, args.width), dtype=torch.bfloat16, device="npu")
         stream = ep._stream()  # drain torch_npu producer queue once, outside timing
+        def dispatch_once():
+            ep._check(ep.lib.hep_dispatch_v2(ep.handle,stream,x.data_ptr(),routes.data_ptr(),experts.data_ptr(),
+                weights.data_ptr(),background.data_ptr(),output.data_ptr(),ids.data_ptr(),count.data_ptr(),
+                scale.data_ptr() if scale is not None else 0,output_scale.data_ptr() if output_scale is not None else 0))
+        def combine_once():
+            ep._check(ep.lib.hep_combine(ep.handle,stream,expert_output.data_ptr(),background.data_ptr(),0,combined.data_ptr()))
+        if replay:
+            dispatch_once();check(acl.aclrtSynchronizeStreamWithTimeout(stream,30000))
+            n,values=check_dispatch(replay,rank,world,output,ids,count,output_scale,source_hashes)
+            expert_output[:n].copy_(values[:,None].expand(n,args.width).npu())
+            ep._stream()  # only oracle preparation; never inside measured iteration
+            combine_once();ep.synchronize();check_combine(combined,expected)
+            print(f"HEP_REAL_MOE_CORRECT rank={rank} policy={policy} local_tokens={local_tokens} expert_records={n}",flush=True)
         rows = []
         dist.barrier()
         for iteration in range(args.warmup+args.iterations):
             started = time.perf_counter_ns()
             check(acl.aclrtRecordEvent(events[0], stream))
-            ep._check(ep.lib.hep_dispatch_v2(ep.handle, stream, x.data_ptr(), routes.data_ptr(),
-                experts.data_ptr(), weights.data_ptr(), background.data_ptr(), output.data_ptr(),
-                ids.data_ptr(), count.data_ptr(), scale.data_ptr() if scale is not None else 0,
-                output_scale.data_ptr() if output_scale is not None else 0))
+            dispatch_once()
             check(acl.aclrtRecordEvent(events[1], stream))
-            ep._check(ep.lib.hep_combine(ep.handle, stream, expert_output.data_ptr(), background.data_ptr(), 0, combined.data_ptr()))
+            combine_once()
             check(acl.aclrtRecordEvent(events[2], stream))
             check(acl.aclrtSynchronizeStreamWithTimeout(stream, 30000))
             wall = (time.perf_counter_ns()-started)/1000
@@ -126,7 +166,10 @@ def main():
                              elapsed(events[0], events[2]), wall])
         status = ep.synchronize()
         metrics = ep.execution_metrics()
-        assert status["sequence"] == (args.warmup+args.iterations)*(8 if args.no_reuse_counts else 7)
+        if replay:
+            check_dispatch(replay,rank,world,output,ids,count,output_scale,source_hashes)
+            check_combine(combined,expected)
+        assert status["sequence"] == (args.warmup+args.iterations+int(replay is not None))*(8 if args.no_reuse_counts else 7)
         assert metrics["plan_calls"] == (0 if policy == "direct" else 1)
         assert metrics["count_rounds"] == (2 if args.no_reuse_counts else 0)
         assert metrics["control_rounds"] == (0 if args.no_reuse_counts else 1)
@@ -165,7 +208,13 @@ def main():
                 latency_reduction_pct=100*(1-multi/direct) if direct else None)
         failed = int(args.require_multipath and any(min(r["dispatch_alternate_flows"], r["combine_alternate_flows"]) == 0 for r in runs if r["policy"] == "multipath"))
         result = dict(config=vars(args), comparison=comparison, runs=runs,
-                      status="NO_ALTERNATE_PAYLOAD" if failed else "MEASURED")
+                      status="NO_ALTERNATE_PAYLOAD" if failed else "MEASURED",
+                      scope="full_dispatch_combine_prequantized_input_v1",
+                      workload=identity if replay else dict(kind="synthetic"),
+                      correctness="payload_scales_expert_multiplicity_and_exact_weighted_combine" if replay else "run_separate_correctness_tests",
+                      includes=["pack", "node_dedup", "fanout", "expert_input_copy", "count_exchange", "planner", "CCU_payload", "weighted_BF16_combine"],
+                      excludes=["router_topk", "input_quantization", "expert_GEMM", "expert_sort_for_GEMM", "allocations", "oracle_checks"],
+                      activation_and_weights="synthetic; real token counts and topk routes" if replay else "synthetic")
         target = Path(args.output); target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(result, indent=2)+"\n")
         print("HEP_BENCH_RESULT", json.dumps(dict(comparison=comparison, output=str(target), status=result["status"])), flush=True)

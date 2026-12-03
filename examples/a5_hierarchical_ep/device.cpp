@@ -222,7 +222,8 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
     if(core==0&&m.state->error!=hep::DeviceTimeout) {
         hep::Store(m.state,hep::State{});hep::Store(Metrics(d),hep::Metrics{});
         Metrics(d)->aivBlocks=cores;*CacheEpoch(d)=0;
-        hep::PrepareDispatch(d.config,m,w,reinterpret_cast<__gm__ int32_t*>(a.ranks),
+        auto local=d.config;local.tokens=d.localTokens;
+        hep::PrepareDispatch(local,m,w,reinterpret_cast<__gm__ int32_t*>(a.ranks),
             reinterpret_cast<__gm__ int32_t*>(a.experts),reinterpret_cast<__gm__ float*>(a.weights),a.scales!=0);
     }
     Barrier(d);if(m.state->error==hep::DeviceTimeout) return;
@@ -268,10 +269,13 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
     Barrier(d);
     if(core==0) {
         hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
-        if(Exchange(d,epoch,dispatchEpoch)) hep::PrepareFinal(d.config,m,w);
+        if(Exchange(d,epoch,dispatchEpoch)) {
+            auto local=d.config;local.tokens=d.localTokens;hep::PrepareFinal(local,m,w);
+        }
     }
     Barrier(d);if(m.state->error==hep::DeviceTimeout) return;
-    HEP_PAYLOAD(ReduceFinal)(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.output),core,cores);
+    auto local=d.config;local.tokens=d.localTokens;
+    HEP_PAYLOAD(ReduceFinal)(local,m,w,reinterpret_cast<__gm__ uint8_t*>(a.output),core,cores);
     Barrier(d);
 }
 

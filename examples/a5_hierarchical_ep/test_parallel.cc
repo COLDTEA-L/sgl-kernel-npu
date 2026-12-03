@@ -16,7 +16,7 @@ void Packed(Rank& a,Rank& b) {
     Check(a.state.error==b.state.error,"parallel error mismatch");
     Check(a.state.packed==b.state.packed&&a.counts==b.counts,"parallel counts mismatch");
     const auto bytes=a.state.packed*hep::WireStride(a.c,a.state.phase);
-    Check(!std::memcmp(a.send.data(),b.send.data(),bytes),"parallel packed payload mismatch");
+    Check(!(bytes?std::memcmp(a.send.data(),b.send.data(),bytes):0),"parallel packed payload mismatch");
 }
 void CachedExchange(std::vector<Rank>& ranks,const std::vector<std::vector<uint64_t>>& cache) {
     auto world=ranks.size();
@@ -38,7 +38,7 @@ void CachedExchange(std::vector<Rank>& ranks,const std::vector<std::vector<uint6
         std::copy(input,input+bytes,output);
     }
 }
-void ParallelCase(uint32_t world,uint32_t group,uint32_t width,uint32_t dtype,uint32_t cores,bool weighted,bool signedWeights=false) {
+void ParallelCase(uint32_t world,uint32_t group,uint32_t width,uint32_t dtype,uint32_t cores,bool weighted,bool signedWeights=false,uint32_t ragged=0) {
     std::vector<Rank> ref,actual;std::vector<Scratch> scratch;
     for(uint32_t r=0;r<world;++r) {
         ref.emplace_back(r,world,group,0,width,dtype,hep::Bf16);
@@ -50,7 +50,7 @@ void ParallelCase(uint32_t world,uint32_t group,uint32_t width,uint32_t dtype,ui
     std::vector<std::vector<uint64_t>> first(world),second(world);
     for(uint32_t epoch=0;epoch<3;++epoch) {
         for(uint32_t id=0;id<world;++id) {
-            auto& a=actual[id];auto& r=ref[id];const auto c=a.c;
+            auto& a=actual[id];auto& r=ref[id];auto c=a.c;if(ragged) c.tokens=ragged==2?0:(id+epoch)%4;
             r.state=hep::State{};a.state=hep::State{};
             for(uint32_t t=0;t<c.tokens;++t) for(uint32_t k=0;k<c.topk;++k) {
                 auto i=t*c.topk+k;
@@ -114,7 +114,7 @@ void ParallelCase(uint32_t world,uint32_t group,uint32_t width,uint32_t dtype,ui
         }
         Exchange(ref);CachedExchange(actual,first);
         for(uint32_t id=0;id<world;++id) {
-            auto& a=actual[id];auto& r=ref[id];auto c=a.c;
+            auto& a=actual[id];auto& r=ref[id];auto c=a.c;if(ragged) c.tokens=ragged==2?0:(id+epoch)%4;
             finalRef[id].resize(c.tokens*c.width*2);finalActual[id].resize(finalRef[id].size());
             hep::Finish(c,r.mem(),finalRef[id].data());hep::PrepareFinal(c,a.mem(),scratch[id].work());
             for(uint32_t core=0;core<cores;++core) hep::ReduceFinal(c,a.mem(),scratch[id].work(),finalActual[id].data(),core,cores);

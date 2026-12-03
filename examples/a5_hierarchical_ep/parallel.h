@@ -30,7 +30,7 @@ HEP_FN void PrepareDispatch(Config c,Memory m,Work w,HEP_GM const int32_t* ranks
     HEP_GM const int32_t* experts,HEP_GM const float* weights,bool hasScale) {
     m.state->phase=DispatchPrimary;m.state->experts=0;BeginPack(c,m);
     if(m.state->error) return;
-    if(ScaleBytes(c)&&!hasScale) {m.state->error=BadRoute;return;}
+    if(c.tokens&&ScaleBytes(c)&&!hasScale) {m.state->error=BadRoute;return;}
     for(uint64_t i=0;i<uint64_t(c.tokens)*c.topk;++i)
         if(ranks[i]<0||uint32_t(ranks[i])>=c.world||experts[i]<0||
            !(weights[i]<=3.402823466e38F&&weights[i]>=-3.402823466e38F)) {m.state->error=BadRoute;return;}
