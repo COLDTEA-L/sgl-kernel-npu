@@ -1,4 +1,18 @@
 """Untimed token- and expert-dependent BF16 reduction probe."""
+import json
+import math
+
+
+class ProbeMismatch(RuntimeError):
+    def __init__(self,details):
+        self.details=details
+        super().__init__('token-dependent weighted BF16 Combine exceeds numerical error bound: '+
+                         json.dumps(details,sort_keys=True,allow_nan=False))
+
+
+def finite_json(value):
+    value=float(value)
+    return value if math.isfinite(value) else str(value)
 
 def probe_values(source_ids,expert_ids,columns):
     import torch
@@ -25,8 +39,18 @@ def check_probe(output,columns,expected,absolute_sum):
     # quantization. Report actual errors instead of claiming bitwise equality.
     bound=(absolute_sum*(4/256)).clamp_min(1e-4)
     error=(actual-expected).abs()
-    if not torch.isfinite(actual).all() or (error>bound).any():
-        raise RuntimeError('token-dependent weighted BF16 Combine exceeds numerical error bound')
+    failed=~torch.isfinite(actual)|(error>bound)
+    if failed.any():
+        examples=[]
+        for token,column in failed.nonzero()[:8].tolist():
+            examples.append(dict(token=token,column=int(columns[column]),
+                actual=finite_json(actual[token,column]),expected=finite_json(expected[token,column]),
+                abs_error=finite_json(error[token,column]),bound=finite_json(bound[token,column]),
+                absolute_sum=finite_json(absolute_sum[token,column])))
+        raise ProbeMismatch(dict(failed_elements=int(failed.sum()),checked_elements=actual.numel(),
+            nonfinite_elements=int((~torch.isfinite(actual)).sum()),
+            max_abs_error=finite_json(error.max()),max_error_to_bound=finite_json((error/bound).max()),
+            examples=examples,combine_dtype='bf16',dispatch_quantization_in_probe=False))
     return dict(max_abs_error=float(error.max()) if error.numel() else 0.,
                 max_allowed_error=float(bound.max()) if bound.numel() else 0.,
                 columns=len(columns),bound='max(1e-4, 4/256 * sum(abs(weighted BF16 inputs)))')

@@ -28,6 +28,30 @@ def write_json(path,value):
     temp=path.with_suffix(path.suffix+'.tmp');temp.write_text(json.dumps(value,indent=2)+'\n');temp.replace(path)
 
 
+def collective_probe(output,columns,expected,absolute_sum,context,output_dir,dist):
+    """Collect all ranks' probe outcomes before any rank starts timed work.
+
+    A local numerical failure must not be hidden by seven secondary Gloo errors.
+    This is outside operator timing and does not change the acceptance bound.
+    """
+    from replay_numeric import check_probe
+    result=None;failure=None
+    try:result=check_probe(output,columns,expected,absolute_sum)
+    except Exception as error:
+        failure=dict(context,error=str(error),details=getattr(error,'details',None))
+        write_json(output_dir/f'failure_step_{context["step"]:04d}_round_{context["round"]}_rank_{context["rank"]}.json',failure)
+        print('MOE_REPLAY_PROBE_FAIL '+json.dumps(failure,sort_keys=True),flush=True)
+    failures=[None]*dist.get_world_size();dist.all_gather_object(failures,failure)
+    failures=[item for item in failures if item is not None]
+    if failures:
+        if dist.get_rank()==0:
+            write_json(output_dir/'failure.json',dict(status='FAILED',stage='combine_probe',failures=failures,
+                note='step_*.json CORRECT applies only to completed calls; this run did not pass'))
+        raise RuntimeError('MOE_REPLAY_PROBE_FAILED '+json.dumps(dict(step=context['step'],round=context['round'],
+            backend=context['backend'],failed_ranks=[item['rank'] for item in failures]),sort_keys=True))
+    return result
+
+
 class HepReplay:
     def __init__(self,ep,args,dtype,device_op):
         import torch
@@ -140,7 +164,7 @@ def main():
         from hierarchical_ep import HierarchicalEP
         from native_replay_adapter import make_native,NativeReplay
         from real_moe_validation import expected_combine,check_combine
-        from replay_numeric import expected_probe,check_probe,probe_values
+        from replay_numeric import expected_probe,probe_values
         native_root=Path(inspect.getfile(native)).resolve().parents[3]
         native_contract=check_native_source(native_root)
         choose,selector=selector_from_source(native_root)
@@ -254,7 +278,10 @@ def main():
                 values[:n]=torch.tensor([((rank*(384//world)+e)%7+1)*.125 for e in ids],dtype=torch.bfloat16)
                 return values[:,None].expand(-1,args.width).contiguous().npu(),row_ids
             rounds=[];oracle_seconds=0.;measured_loop_seconds=0.;rebind_seconds=0.
-            for backend in ORDER:
+            for round_index,backend in enumerate(ORDER):
+                round_context=dict(rank=rank,step=index,call=selection['call'],round=round_index,backend=backend,
+                    dtype=args.dtype,sequence_before=expected_sequence,requested_steps=indices,signature=signature)
+                print('MOE_REPLAY_ROUND_BEGIN '+json.dumps(round_context,sort_keys=True),flush=True)
                 provider=native_case if backend=='native' else hep
                 rebind_start=time.perf_counter()
                 if backend!='native':hep.bind(x,routes,experts,weights,backend=='direct')
@@ -274,7 +301,8 @@ def main():
                 probe_y.index_copy_(1,probe_columns.to(x.device),probe_columns_values.npu())
                 torch.npu.synchronize()
                 probe_out=provider.combine(probe_y,probe[3]);torch.npu.synchronize()
-                numeric_error=check_probe(probe_out,probe_columns,probe_expected,probe_abs_sum)
+                numeric_error=collective_probe(probe_out,probe_columns,probe_expected,probe_abs_sum,
+                    round_context,args.output_dir,dist)
                 del probe,probe_y,probe_out,probe_experts,probe_sources,probe_columns_values
                 if backend!='native':
                     expected_sequence+=14

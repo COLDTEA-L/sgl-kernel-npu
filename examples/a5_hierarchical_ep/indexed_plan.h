@@ -14,6 +14,8 @@ template<class T> HEP_FN void MetaPut(HEP_GM T* dst,const T& value) {
         uint32_t word=0;__builtin_memcpy(&word,v+i*4,4);
         AscendC::WriteGmBypassDCache(d+i,word);
     }
+#elif defined(HEP_TEST_META_PUT)
+    HEP_TEST_META_PUT(dst,value);
 #else
     *dst=value;
 #endif
@@ -186,15 +188,21 @@ HEP_FN void EmitExperts(Config c,Memory m,Work w,IndexedPlan p,HEP_GM int32_t* i
     uint32_t out=uint32_t(p.starts[uint64_t(core)*MetaPitch(c)]);
     for(uint32_t i=RowBegin(m.state->received,core,cores);i<RowBegin(m.state->received,core+1,cores);++i) {
         auto* row=m.recv+uint64_t(i)*Stride(c);const auto h=Read(Head(row));
-        MetaPut(p.primary.headers+i,h);MetaPut(p.primary.head+i,End);uint32_t last=End;
+        MetaPut(p.primary.headers+i,h);
+        const uint32_t first=out;
         for(uint32_t k=0;k<c.topk;++k) {
             const auto route=Read(Routes(row)+k);
             if(route.rank!=int32_t(c.rank)) continue;
             MetaPut(m.mapping+out,Mapping{h.source,h.token,k,h.primary,route.expert,route.weight});
-            MetaPut(ids+out,route.expert);MetaPut(w.task+out,i);MetaPut(p.primary.next+out,End);
-            if(last==End) MetaPut(p.primary.head+i,out);else MetaPut(p.primary.next+last,out);
-            last=out++;
+            MetaPut(ids+out,route.expert);MetaPut(w.task+out,i);
+            // Each bypass-written word must have only one store before the
+            // phase DSB. st_dev WAW completion need not follow issue order:
+            // writing End first then replacing it can leave a truncated list.
+            if(out!=first) MetaPut(p.primary.next+out-1,out);
+            ++out;
         }
+        MetaPut(p.primary.head+i,out==first?End:first);
+        if(out!=first) MetaPut(p.primary.next+out-1,End);
     }
 }
 HEP_FN Work ReverseWork(Work scratch,ReverseMap map) {return {scratch.task,map.head,nullptr,map.next,0};}

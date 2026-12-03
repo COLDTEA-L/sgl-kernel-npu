@@ -689,7 +689,7 @@ struct Runtime {
         std::printf("HEP_REGISTER_PASS rank=%u kernels=3 die=%u shared_mapping_stable=1 command_variables=%u notify_slots_used=%u address_error_mask=%u static_profiles=1 ordered_mmio=1 self_copy=ccu_grouped self_overlap=1\n",
             c.rank,die,variablesCount,hep::channel::SlotsUsed,unsigned(hep::channel::AddressAndErrorMask));
         std::printf("HEP_PAYLOAD_PROFILE rank=%u impl=%s tile_elements=4096 copy_tile_bytes=8192 double_buffer=%u planner_ub_offset=32768 phase_barriers=retained\n",c.rank,HEP_VECTOR_PAYLOAD?"vector":"scalar",unsigned(HEP_VECTOR_PAYLOAD));
-        std::printf("HEP_METADATA_PROFILE rank=%u indexed=%u reverse_maps=dispatch_scoped parallel_prepare=%u\n",c.rank,device.indexedMetadata,device.indexedMetadata);
+        std::printf("HEP_METADATA_PROFILE rank=%u indexed=%u reverse_maps=dispatch_scoped parallel_prepare=%u expert_list_store=%s\n",c.rank,device.indexedMetadata,device.indexedMetadata,device.indexedMetadata?"single_write":"cached_reference");
         std::printf("HEP_EXECUTION_PROFILE rank=%u mode=fused aiv_launches=1 ccu_launches=1 runtime_hccl_calls=0 planning_stages=1 configurable_aiv=1 count_reuse_available=1 node_global_target_planner=1\n",c.rank);
         std::fflush(stdout);
     }

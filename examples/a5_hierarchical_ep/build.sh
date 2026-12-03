@@ -31,6 +31,8 @@ g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_self_copy.cc" -o "$
 "${output_dir}/test_self_copy"
 g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_indexed_plan.cc" -o "${output_dir}/test_indexed_plan"
 "${output_dir}/test_indexed_plan"
+g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_metadata_stores.cc" -o "${output_dir}/test_metadata_stores"
+"${output_dir}/test_metadata_stores"
 g++ -std=c++17 -O2 -Wall -Wextra -Werror -DHEP_TEST_INDEXED "${source_dir}/test_payload_pipeline.cc" -o "${output_dir}/test_indexed_payload"
 "${output_dir}/test_indexed_payload"
 echo "INDEXED_PAYLOAD_PASS (CPU equivalence; no NPU execution)"

@@ -236,6 +236,51 @@ done
 不能凭单轮噪声宣称达标。挑选核数的三例只能作为筛选，最终结论仍需第 3/4 步全量验证。
 若仍明显落后，先回传新诊断与未插桩结果，继续定位；不隐去负结果或转用 native 冒充自研。
 
+## 2c. indexed 专家链表写入顺序修复与数值回归
+
+`7dfc6a5` 上报现场按启动命令和 sequence 核对为 **`0 → 243 → 2`**：
+step0 六轮完成（48 条 ROUND_PASS），idx243 前四轮完成（32 条），第二次 direct
+的 rank2 在 probe 失败，其余 rank 的 Gloo 断开是后续错误。
+`step_0000.json status=CORRECT` 只证明 step0 正确；`summary.json PARTIAL` 并非整套通过。
+日志行可合并，不用 `grep -c` 的行数当 ROUND_PASS 事件数。
+
+源码确认了一个同步缺陷：`EmitExperts` 在同一阶段内经 `WriteGmBypassDCache`
+先写 `head/next=End`，再向同一地址写真实索引，两次之间没有 DSB。
+SDK 的 [GM 内存一致性说明](https://asc.gitcode.com/guide/programming_guide/advanced_programming/memory_model/memory_consistency.html)
+明确指出：绕过 DCache 的同址 WAW 不保证按发出次序完成，不能以最后发出的值必然生效为前提。
+这可能令返回链表缺项；CPU 的即时赋值模拟不覆盖该行为。
+修复让每个 head/next 地址在阶段内**只写一次最终值**，继续在阶段末同步，
+不引入逐条 DSB，不改变 CCU 协议/核数/4096 tile/误差界。
+此缺陷已由源码和反序完成模型确认，**本次硬件失败是否由它导致仍需复测**。
+
+probe 的专家输出由 token/expert ID 直接生成 BF16，Combine 也是 BF16。
+MXFP8 是 Dispatch 精度，不经过这个 probe 的输出数值链；不得放宽界来容纳“FP8 量化”。
+4096 tile 切分特征列，不分组专家贡献项；不会据此改变每列 FP32 累加顺序。
+
+执行顺序：
+
+1. 第 1 步重新编译。新增 `METADATA_STORE_ORDER_PASS single_write_per_word=1 reversed_completion=1`；
+   该测试逆序完成专家映射的所有 32-bit 写入，并检查链表及元数据，覆盖 1/2/4/8/16 核、两种 Dispatch dtype 和复用。
+   内含旧 `End→索引` 的失败负对照；它是 CPU 模型，不是设备访存模拟器或 NPU 通过证据。
+2. **原样重跑第 2 步**，`--steps 0 243 2 --warmup 2 --iterations 3`、4核；
+   两种 dtype 使用新的目录，例如 `smoke_storefix_bf16` / `smoke_storefix_mxfp8`，不用旧报告续跑。
+   要求 `indexed=1 expert_list_store=single_write`、原 sequence 196/392/588 和最终 SUITE_PASS。
+3. 两种 dtype 都通过后，独立重启再重复一次 MXFP8 相同顺序；
+   再以 `--steps 243 0 2`、新目录验证大→小→小调用切换。顺序变化是附加覆盖，不替代原现场回归。
+4. 正确性均通过才继续第 2b 步性能，保持未插桩计时。当前不跑第 3/4 步全量性能。
+
+新版每轮打印 `MOE_REPLAY_ROUND_BEGIN`，包含 rank/step/call/round(0..5)/backend/dtype/sequence_before。
+probe 失败会保存 `failure_step_XXXX_round_R_rank_N.json` 及汇总 `failure.json`：
+包括错误 token/列、actual/expected/绝对误差/原误差界、失败元素数。
+各 rank 在计时外汇总 probe 结果后共同报 `MOE_REPLAY_PROBE_FAILED`，不再让其余 rank
+进入计时屏障并只留下 Gloo 断开。已完成调用的 CORRECT 报告保留；失败调用不写完成报告。
+
+若仍失败，保留上述文件和完整日志，停止性能测试。可做一次诊断对照：
+对**同一失败顺序和命令**设置 `HEP_REFERENCE_METADATA=1`、新输出目录（indexed=0）。
+此对照仍保留新版 tile/fanout；若通过只说明问题局限于 indexed 路径或其时序，
+不证明本次 WAW 是唯一原因，更不能称作完全复现 a605a88。
+不要先调误差阈值、删 probe 或切换成 native 来冒充修复。
+
 ## 3. 同进程跑全部 259 次，支持续跑
 
 第 2 步通过后执行；每个 dtype 仅一次 torchrun。
