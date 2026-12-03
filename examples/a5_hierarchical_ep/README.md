@@ -151,3 +151,5 @@ Planner开销隔离：矩阵入口新增 `--planner-ablation`，按 direct / pla
 最新优化和低于10µs的验收目标见 `MATRIX_VALIDATION.md` 第4d步；`--compact64-planner` 可选择上一版64位compact，`--reference-planner` 可关闭compact作对照。`--profile-planner` 仅用于设备分段ticks诊断，不能代替无profile性能验收。7eba4f75上卡B−A仍为11–26µs，新版是否低于10µs需CANN9.3实测。初始化 `HEP_PLANNER_PROFILE compact_l1=1` 只表示选择了该实现，不表示性能达标。
 
 已从用户确认的 f3long_mooncake_256 token路由恢复259组EP8/32/64逐专家记录矩阵，位于 `fixtures/f3long_mooncake_256/`。8卡直接使用 `steps_ep8.json`，按 `MATRIX_VALIDATION.md` 第3b节执行；无需实验机原始dump。来源、映射、SHA及模拟器逐元素核对结果随文件提供。
+
+生产 AllToAllV 基线和 HEP direct/multipath 的共同计时边界见 [VLLM_BASELINE_VALIDATION.md](VLLM_BASELINE_VALIDATION.md)。新增脚本直接调用安装的 vLLM Ascend token dispatcher；HEP 对照包含量化、专家排序和逆排序，不与旧预量化 C API benchmark 混算收益。
