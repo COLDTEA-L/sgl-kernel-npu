@@ -118,6 +118,8 @@ timeout --kill-after=10s 600s torchrun --standalone --nproc_per_node=8 matrix_be
 
 ### 3a. 第二数据集：f3long_mooncake_256
 
+**已有恢复好的token路由矩阵随仓库提供，直接使用第3b节，无需重做raw导出。** 本节raw流程仅供拿到另一份采集后重新导出时使用。
+
 新增数据独立保存为 `steps_f3long_k256.json`，不覆盖旧 `steps_mooncake_k256.json`，不删除旧结果。新文件使用自己的SHA、矩阵数和输出目录；旧SHA和CPU表仍准确描述旧输入，并未失效。不同数据集不直接相减绝对耗时，分别在同一输入上做A/B/C和32/64后端对比。**<10µs仍是性能目标，逐数据集、矩阵报告，不因为输入变了而取消。**
 
 采集机转换流程：
@@ -138,6 +140,54 @@ python3 audit_matrix.py --steps /实际路径/steps_f3long_k256.json \
 7. 第3步短回归将 `MATRIX_STEPS` 改为新文件，用上述候选索引替换 `--step 0 --step 40`；然后按第4d步分别跑MXFP8/BF16的新旧后端对照，另起 `logs/f3long_k256/` 输出。正确性可使用 `--all-steps` 覆盖实际全部矩阵，按资源情况用多个 `--step` 分段跑性能并保存索引覆盖表。不要为了套旧文档而补足/截断成87个矩阵；最终分布报告须说明覆盖和缺失，不能只挑正收益样本。
 
 无需为切换数据修改算子或现有JSON loader。`benchmark_planner_cpu.cc`的内置两份矩阵继续用作旧输入回归，不把其中CPU数值/峰值期望写进f3long报告。新数据应核对32/64计划一致性和资源模型，而非旧矩阵的具体峰值。
+
+### 3b. 已恢复的 f3long token 路由矩阵（直接拉取使用）
+
+用户已确认这组token路由来自 **f3long_mooncake_256**。从开发服务器保留的 `ep8-prefill.jsonl` 备份恢复（文件在服务器上名为 `routes.jsonl`），原始SHA256为 `1c1c0ed89df01667fb602921cbbf987617cc12d942ca29ffe56f6af78404b796`。**不需要实验机原始dump，不需要再写适配器。**
+
+目录：`fixtures/f3long_mooncake_256/`。已提交纯矩阵JSON、`provenance.json`、`audit_ep8.json`、`simulator_verification.json`，未复制73MB token原文件进代码仓。
+
+| 文件 | 用途 | 矩阵数 |
+| --- | --- | ---: |
+| `steps_ep8.json` | 现有8卡实验直接回放 | 259 |
+| `steps_ep32.json` | 32 rank的round-robin映射输入，供后续多机验证 | 259 |
+| `steps_ep64.json` | 64 rank的round-robin映射输入，供后续多机验证 | 259 |
+
+EP8矩阵文件SHA256：`6adacdbd10fa7833b78dea615cd017b882bfaeda48e3102d843187dd6a01bc99`。其他文件SHA在provenance中。每份总计 **3,094,123 token、18,564,738专家记录**。文件索引与原始call/layer/source行号的一一对应见provenance；当前call为42–300，沿用输入已保留的调用，不再额外过滤或按40层合并。
+
+恢复规则与模拟器一致：
+
+- 每 `(step, layer, source_rank)` 的第 `t` 个token，目标EP为E时源卡=`source_rank*(E/8)+t%(E/8)`。本次scale=1，不复制token、不抽样其他调用；**不是历史EP32 mixed4x负载的恢复**。
+- 64-rank专家placement使用已知连续分配 `placement64[e]=e//6`。目标EP的专家卡=`placement64[e]//(64/E)`，因此EP8是 `e//48`、EP32是 `e//12`。EP8是同一placement按8卡折叠的模拟器部署口径，不另行证明采集部署的EPLB状态。
+- 每个token的6个专家命中分别加1，**同一目的rank上的两个专家计两条记录**；保留self，不做节点/rank去重，不从manifest的ntok补假token。每个EP8源行和=真实token数×6。
+- 这是模拟器 `native_prefill_anchor.expert_splits` 的逐专家记录矩阵，可直接输入通信微基准。不是生产分层dispatch去重后的阶段矩阵，也不是节点归并后的combine矩阵；不能拿同一个矩阵改dtype就称为真实Combine流量。
+
+在服务器Docker中直接调用原模拟器 `load_routes`、`mapped_routes`、`placement`、`expert_splits` 核对全部259组的EP8/32/64输出，要求逐元素相等；结果为 `SIMULATOR_MATRIX_MATCH_PASS`，来源代码SHA见验证JSON。另外检查每个源行守恒、总量守恒、EP32/64按源/目的分组折叠与EP8完全一致。以上是CPU语义校验，不是NPU运行证据。
+
+**给DeepSeek的执行顺序：**
+
+1. 拉取本提交，按第1步编译，使用现有CANN9.3。将输入变量改为仓库内文件：
+
+```bash
+export MATRIX_STEPS="$PWD/fixtures/f3long_mooncake_256/steps_ep8.json"
+export DIE_MAP=0,0,0,0,1,1,1,1
+sha256sum "$MATRIX_STEPS"
+python3 audit_matrix.py --steps "$MATRIX_STEPS" --output logs/f3long_k256/input_audit.json
+```
+
+2. 第3步的EP8冒烟命令用此输入，将 `--step 0 --step 40` 替换为 **`--step 0 --step 2 --step 243`**，追加 `--planner-ablation`，输出改为 `logs/f3long_k256/smoke.json`。warmup=2、iterations=3时，三矩阵、六策略轮最终sequence=216。索引来自纯流量审计：0最大源倾斜，2最小非零跨rank量，243最大跨rank量；与旧mooncake索引含义无关。
+3. 通过后按第4d节做register32/compact64两后端、MXFP8/BF16的A/B/C性能，同样使用上述三个索引和 `logs/f3long_k256/` 独立输出；**不要对新输入断言旧step0/40的具体峰值常数**。检查同一输入的32/64计划一致性和B零发布分流。仍超10µs时用第4d的profile诊断。
+4. 之后以 `--all-steps`、短iterations检查259组正确性；性能可分段重复多个 `--step`，记录覆盖范围。8卡只运行EP8文件，不把64×64矩阵截成8×8使用。
+
+如需从另一份同schema token文件重建，可运行：
+
+```bash
+python3 restore_route_matrices.py --routes /实际路径/ep8-prefill.jsonl \
+  --out-dir /新输出目录 --dataset f3long_mooncake_256 \
+  --dataset-evidence 已核实的采集记录 --ep 8 32 64
+```
+
+可选 `--placement64 placement.json`、`--manifest manifest.json`；manifest只使用 `dropped_dummy_calls`，token数量总是读取topk_ids。缺rank、重复rank、非法专家会报错，空列表合法。自定义placement必须384专家、每个EP64 rank恰好6个专家。源码和输入SHA自动记录；不要覆盖本次已验证文件。
 
 ## 4. 正式性能
 

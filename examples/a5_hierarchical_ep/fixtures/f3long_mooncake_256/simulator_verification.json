@@ -1,0 +1,18 @@
+{
+  "status": "SIMULATOR_MATRIX_MATCH_PASS",
+  "groups": 259,
+  "tokens": 3094123,
+  "records": 18564738,
+  "eps": [
+    8,
+    32,
+    64
+  ],
+  "source_routes_sha256": "1c1c0ed89df01667fb602921cbbf987617cc12d942ca29ffe56f6af78404b796",
+  "simulator_sources": {
+    "model.py": "348b134ffdd1300e88369df4128f116ebeac4ba0539c83e324b697683d1dc948",
+    "ep64_sim.py": "a34cad84216fbdb8a846c1844b48a859a0c82704ed1ae051ca46243126eb271e",
+    "native_prefill_anchor.py": "b55682af609016b541f3db98a545343a9aa01e46c1303c4844d285c6e716e8b6"
+  },
+  "scope": "CPU exact mapping/count comparison; no NPU execution or measured performance"
+}

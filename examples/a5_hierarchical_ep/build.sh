@@ -22,6 +22,7 @@ g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_self_copy.cc" -o "$
 "${output_dir}/test_self_copy"
 python3 "${source_dir}/test_planner_timing.py"
 python3 "${source_dir}/test_matrix_audit.py"
+python3 "${source_dir}/test_restore_routes.py"
 python3 "${source_dir}/test_matrix_tools.py"
 python3 "${source_dir}/test_tools.py"
 if python3 -c 'import torch' >/dev/null 2>&1; then

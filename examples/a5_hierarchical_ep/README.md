@@ -147,3 +147,5 @@ Python 构造参数：`dispatch_aiv=1, combine_aiv=1, reuse_counts=True`。两�
 Planner开销隔离：矩阵入口新增 `--planner-ablation`，按 direct / plan_only / multipath / multipath / plan_only / direct 测量。`plan_only` 完整运行AIV规划但发布全direct，保留候选指标并单独读回实际发布的命令。按 [MATRIX_VALIDATION.md 第4b步](MATRIX_VALIDATION.md#4b-planner-开销三组对照本轮重点) 获取 B−A、C−B、C−A；不要把端到端消融差值称为纯planner kernel耗时。新增API `hep_matrix_run_mode`，旧 `hep_matrix_run` 的0/1语义保持不变，需重编译两个库。
 
 最新优化和低于10µs的验收目标见 `MATRIX_VALIDATION.md` 第4d步；`--compact64-planner` 可选择上一版64位compact，`--reference-planner` 可关闭compact作对照。`--profile-planner` 仅用于设备分段ticks诊断，不能代替无profile性能验收。7eba4f75上卡B−A仍为11–26µs，新版是否低于10µs需CANN9.3实测。初始化 `HEP_PLANNER_PROFILE compact_l1=1` 只表示选择了该实现，不表示性能达标。
+
+已从用户确认的 f3long_mooncake_256 token路由恢复259组EP8/32/64逐专家记录矩阵，位于 `fixtures/f3long_mooncake_256/`。8卡直接使用 `steps_ep8.json`，按 `MATRIX_VALIDATION.md` 第3b节执行；无需实验机原始dump。来源、映射、SHA及模拟器逐元素核对结果随文件提供。
