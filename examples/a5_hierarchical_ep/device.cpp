@@ -339,7 +339,7 @@ __aicore__ inline void SingleGroupCombine(hep::Device d,hep::CombineArgs a,uint6
     if(core==0) Exchange(d,epoch,dispatchEpoch);
     Barrier(d);StageMark(d,1,6);StageSkip(d,1,7,12);
     if(m.state->error==hep::DeviceTimeout) return;
-    if(core==0&&m.state->received!=GetIndexed(d).sizes[2]) m.state->error=hep::BadRecord;
+    if(core==0) hep::ValidateReverseOutput(m,GetIndexed(d).sizes[2]);
     w=hep::ReverseWork(w,GetIndexed(d).final);
     StageMark(d,1,13);Barrier(d);StageMark(d,1,14);
     auto local=d.config;local.tokens=d.localTokens;
@@ -429,7 +429,7 @@ __aicore__ inline void SingleGroupCombine(hep::Device d,hep::CombineArgs a,uint6
     if(d.indexedMetadata) Barrier(d);
     StageMark(d,1,12);
     if(d.indexedMetadata) {
-        if(core==0&&m.state->received!=GetIndexed(d).sizes[2]) m.state->error=hep::BadRecord;
+        if(core==0) hep::ValidateReverseOutput(m,GetIndexed(d).sizes[2]);
         w=hep::ReverseWork(w,GetIndexed(d).final);
     } else if(core==0&&exchanged) {
         auto local=d.config;local.tokens=d.localTokens;hep::PrepareFinal(local,m,w);

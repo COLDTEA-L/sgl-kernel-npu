@@ -168,14 +168,80 @@ void ParallelCase(uint32_t world,uint32_t group,uint32_t width,uint32_t dtype,ui
             auto& a=actual[id];auto& r=ref[id];auto c=a.c;if(ragged) c.tokens=ragged==2?0:(id+epoch)%4;
             finalRef[id].resize(c.tokens*c.width*2);finalActual[id].resize(finalRef[id].size());
             hep::Finish(c,r.mem(),finalRef[id].data());scratch[id].final();
-            if(single) Check(a.state.received==scratch[id].plan.sizes[2],"single reverse received row count");
+            hep::ValidateReverseOutput(a.mem(),scratch[id].plan.sizes[2]);
+            Check(!a.state.error,"valid reverse output rejected");
             for(uint32_t core=0;core<cores;++core) hep::ReduceFinal(c,a.mem(),scratch[id].work(),finalActual[id].data(),core,cores);
             Check(finalRef[id]==finalActual[id],"parallel combine differs from scalar reference");
         }
     }
     std::printf("INDEXED_CASE_PASS world=%u group=%u width=%u dtype=%u cores=%u weighted=%u single=%u\n",world,group,width,dtype,cores,weighted,single);
 }
+// Model the same count/control cancellation used by Exchange. This exercises
+// the complete reverse preparation -> fresh error -> transport -> final check,
+// including the extra cached PayloadOnly return in the two-stage schedule.
+void ReverseErrorCases() {
+    for(uint32_t world:{2U,8U,32U}) for(bool single:{false,true}) for(bool reuse:{false,true}) {
+        if(single&&world>8) continue;
+        for(uint32_t badRank=0;badRank<world;++badRank) {
+            std::vector<Rank> ranks;std::vector<Scratch> scratch;
+            std::vector<std::vector<uint64_t>> cache;
+            for(uint32_t id=0;id<world;++id) {
+                ranks.emplace_back(id,world,single?world:8,0,7,hep::Fp8E4m3,hep::Bf16);
+                auto& r=ranks.back();scratch.emplace_back(r.c.capacity);auto& w=scratch.back();
+                w.indexed.resize(hep::IndexedLayout(r.c).bytes);
+                w.plan=hep::IndexedMemory(r.c,reinterpret_cast<uint64_t>(w.indexed.data()));
+                w.plan.sizes[0]=w.plan.sizes[1]=w.plan.sizes[2]=world;
+                cache.emplace_back(world*hep::CountPitch(r.c));
+                for(uint32_t s=0;s<world;++s) for(uint32_t d=0;d<world;++d)
+                    cache.back()[uint64_t(s)*hep::CountPitch(r.c)+d]=1;
+                hep::BeginReverse(r.c,r.mem(),w.plan,false,cache.back().data(),17,17);
+                Check(!r.state.error&&r.state.packed==world,"valid reverse before budget injection");
+                const uint64_t budget[2]={id==badRank?~uint64_t{0}:0,0};
+                hep::EndPack(r.c,r.mem(),budget);
+            }
+            for(uint32_t phase=0;phase<hep::PayloadStages(single);++phase) {
+                if(phase) for(uint32_t id=0;id<world;++id) {
+                    auto& r=ranks[id];
+                    hep::BeginReverse(r.c,r.mem(),scratch[id].plan,true,cache[id].data(),17,17);
+                    Check(r.state.error==hep::BadRoute,"secondary prepare overwrote propagated budget error");
+                    hep::EndPack(r.c,r.mem(),nullptr);
+                }
+                for(auto& r:ranks) {
+                    if(reuse) hep::RestoreCounts(r.c,r.mem(),cache[r.c.rank].data(),17,17);
+                    for(uint32_t src=0;src<world;++src) {
+                        auto* row=r.matrix.data()+uint64_t(src)*hep::CountPitch(r.c);
+                        if(!reuse) std::copy(ranks[src].counts.begin(),ranks[src].counts.end(),row);
+                        else if(!phase) for(uint32_t j=0;j<3;++j) row[world+j]=ranks[src].counts[world+j];
+                    }
+                    hep::Plan(r.c,r.mem(),false);
+                    Check(r.state.error==hep::BadRoute,"control exchange failed to propagate budget error");
+                    for(const auto& choice:r.choices) Check(!choice.directBytes&&!choice.relayBytes,"cancelled payload must be zero");
+                }
+            }
+            for(uint32_t id=0;id<world;++id) {
+                auto& r=ranks[id];
+                // Exercise zero as well as stale partial receive counters:
+                // neither is a valid completeness signal after cancellation.
+                r.state.received=id==badRank?0:world/2;
+                hep::ValidateReverseOutput(r.mem(),scratch[id].plan.sizes[2]);
+                Check(r.state.error==hep::BadRoute,"final row check overwrote propagated budget error");
+                Check(r.state.phase==(single?hep::CombinePrimary:hep::CombineReturn),"logical phase numbering changed");
+            }
+        }
+    }
+    Rank r(0,8,8);r.state.received=5;
+    hep::ValidateReverseOutput(r.mem(),6);
+    Check(r.state.error==hep::BadRecord,"successful transport must still reject short return");
+    r.state.error=0;hep::ValidateReverseOutput(r.mem(),5);
+    Check(!r.state.error,"valid return rejected");
+    for(uint64_t error:{uint64_t(hep::BadRoute),uint64_t(hep::Capacity),uint64_t(hep::BadRecord),uint64_t(hep::DeviceTimeout)}) {
+        r.state.error=error;hep::ValidateReverseOutput(r.mem(),6);
+        Check(r.state.error==error,"final validation must preserve prior errors");
+    }
+    std::puts("REVERSE_ERROR_PASS single/two_stage/world2_8_32/counts_cached_fresh/all_fault_ranks/sticky_error/short_return (CPU only)");
+}
 void SingleGroupCases() {
+    ReverseErrorCases();
     {
         std::vector<uint32_t> groups(8,7),nodes(8,4);
         Check(hep::SingleGroupEligible(8,groups.data(),nodes.data(),true),"nonzero topology labels");

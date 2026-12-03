@@ -214,11 +214,19 @@ HEP_FN Work ReverseWork(Work scratch,ReverseMap map) {return {scratch.task,map.h
 HEP_FN void BeginReverse(Config c,Memory m,IndexedPlan p,bool secondary,HEP_GM const uint64_t* cache,
     uint64_t cachedEpoch,uint64_t dispatchEpoch) {
     m.state->phase=secondary?CombineReturn:CombinePrimary;BeginPack(c,m);
+    // A cancelled earlier exchange has no normal payload/count contract.
+    // Keep its error while still participating in the remaining rendezvous.
+    if(m.state->error) return;
     if(cachedEpoch!=dispatchEpoch) {m.state->error=BadRecord;return;}
     for(uint32_t peer=0;peer<c.world;++peer) {
         m.counts[peer]=cache[uint64_t(peer)*CountPitch(c)+c.rank];m.state->packed+=m.counts[peer];
     }
     if(m.state->packed!=p.sizes[secondary?0:1]||m.state->packed>c.capacity) m.state->error=BadRecord;
+}
+HEP_FN void ValidateReverseOutput(Memory m,uint64_t expectedRows) {
+    // Error/control propagation deliberately suppresses payload. A truncated
+    // receive after cancellation must not overwrite the original error.
+    if(!m.state->error&&m.state->received!=expectedRows) m.state->error=BadRecord;
 }
 HEP_FN void EmitReverse(Config c,Memory m,Work w,ReverseMap map,uint32_t core,uint32_t cores) {
     if(m.state->error) return;

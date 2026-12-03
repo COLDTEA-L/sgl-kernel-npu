@@ -450,6 +450,40 @@ no_reuse改为cached_phases=0、control_rounds=0、count_rounds=1，pair_epochs�
 全部断言由脚本执行，不要求均衡合成路由一定分流。
 多组EP8回退只验证通用协议，**不冒充EP32真实跨机通过**。
 
+### 2e-1a 负预算错误码保留回归（e52d95f现场问题）
+
+e52d95f的一阶段双卡、EP8双dtype 100轮、no-reuse和多组回退已由实验机报告通过；
+负Combine背景预算注入完成了sequence=4并在所有rank报错，但错误码被覆盖成3。
+根因是最终indexed返回记录数校验在已有错误时仍执行：取消payload后，接收数不满足正常约束，
+原有BadRoute=1被BadRecord=3覆盖。两阶段最终校验也有同类风险，其次阶段准备也需保留既有错误。
+本修复仅在无错误时校验返回完整性；仍执行规定的通信握手，正常返回缺记录仍报BadRecord。
+**阶段枚举未变：2=CombinePrimary，3=CombineReturn；一阶段没有重新编号。** 不改注入期望值。
+
+先执行第1步重编译，新增 `REVERSE_ERROR_PASS`；CPU覆盖EP2/8/32、每个rank作为故障源、
+计数复用开/关、一/两阶段及正常短返回检查。已有100轮无需先全部重跑，优先执行下面的四项：
+
+```bash
+unset HEP_REFERENCE_METADATA HEP_PROFILE_STAGES HEP_PROFILE_PLAN HEP_DEBUG_WAIT_POLLS
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export HCCL_OP_EXPANSION_MODE=CCU_SCHED
+LIB="$PWD/build_vector/libhierarchical_ep.so"
+for mode in 0 1; do
+  for reuse in on off; do
+    extra=()
+    if [[ "$reuse" == off ]]; then extra=(--no-reuse-counts); fi
+    HEP_SINGLE_GROUP="$mode" torchrun --standalone --nproc_per_node=8 test_distributed.py \
+      --group-size 8 --expect-single-group "$mode" --dies 0,0,0,0,1,1,1,1 \
+      --tokens 8 --width 5120 --dispatch-dtype mxfp8 --combine-dtype bf16 \
+      --dispatch-aiv 16 --combine-aiv 16 --inject combine_background \
+      --library "$LIB" "${extra[@]}"
+  done
+done
+```
+
+四项都应rc=0、`HEP_EXPECTED_ERROR_PASS combine_background`，脚本仍要求所有rank错误码=1。
+通过后继续第2e-2真实路由正确性，再执行第2e-3性能；不能将本项预期错误当作数值通过。
+若仍为3或超时，保留完整status和日志，不把expected改成3。
+
 ### 2e-2 真实路由完整算子正确性
 
 先测已能运行的MXFP8，再测BF16；原生rc=15时保留现场，确认干净卡后重试，
