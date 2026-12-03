@@ -55,11 +55,22 @@ VLLM_ASCEND_ROOT=$(python3 -c 'import importlib.util,pathlib; print(pathlib.Path
 python3 audit_moe_replay.py --vllm-root "$VLLM_ASCEND_ROOT" --output logs/moe_native_replay/selection_audit.json
 python3 test_native_selector_source.py "$VLLM_ASCEND_ROOT"
 python3 real_moe_routes.py
+python3 native_replay_runtime.py 2>&1 | tee logs/moe_native_replay/runtime_preflight.log
 ```
 
 使用 yuanwen_dsk **CANN 9.3.0**，不降级、不混头文件。
 需 `BUILD PASS`、`RAGGED_MOE_CPU_PASS`、`MOE_REPLAY_SELECTION_PASS`（`ALLTOALL:259`）、
 `NATIVE_SELECTOR_SOURCE_PASS`、`REAL_MOE_ROUTES_PASS matrix_checks=777`。
+最后的单进程预检必须输出 **`NATIVE_REPLAY_RUNTIME_PASS`**：它在已安装的 vLLM/Ascend
+环境中创建真正的 `VllmConfig`，进入 current-config context，调用
+`init_ascend_config(vllm_config)`，再读取 singleton、硬件策略和 MX scale 算法，
+导入真实 dispatcher 并构造 BF16/W4A8MXFP 参数。与正式回放共用初始化函数；
+不创建分布式组、不注册 CCU、不分配测试张量、不执行 Dispatch/Combine。
+后端导入仍可能探测设备，因此应在实验容器及正常驱动环境下执行。
+`set_current_vllm_config` 本身不会初始化 Ascend singleton；不要改为读环境变量、
+伪造配置或 `--skip-native` 绕过。预检失败时保留完整 traceback，停止第 2 步。
+编译中的 `NATIVE_RUNTIME_LIFETIME_CPU_PASS` 只用替身检查初始化顺序及错误传播，
+**不能替代这个安装环境预检，更不能代表上卡通过**。
 数据归档已在仓库，不寻找外部路径。源码/CPU 检查不代表 NPU 执行通过。
 如果实验机不是审阅的 dataclass dispatcher ABI，保留路径、版本和 traceback，不用 mock 代替原生实现。
 
@@ -88,6 +99,8 @@ done
 检查：
 
 - 每个 dtype 只有一次 `MOE_REPLAY_INITIALIZED`，`contexts_per_rank=1`；每 rank 一次 `HEP_CREATE_PASS`，三个 CCU profiles。
+- 每 rank 先有 `MOE_REPLAY_NATIVE_CONFIG`，显示 `enable_fused_mc2=0`、`dynamic_mx_quant_scale_alg=0`；
+  配置源码 SHA 与初始化结果写入 `selection.json` 的 identity，并参与续跑签名。
 - 每 rank 每调用 6 条 `MOE_REPLAY_ROUND_PASS`；三个调用都通过，最后 `MOE_REPLAY_SUITE_PASS`。
 - HEP sequence 跨调用单调递增：本命令每调用 `4 × (2+2+3) × 7 = 196`，结束依次 **196、392、588**。
   native 轮不推进 HEP sequence。不能在换输入时归零或复用旧计数。

@@ -18,6 +18,7 @@ from real_moe_routes import DEFAULT_ARCHIVE, manifest, load_step, sha256
 from vllm_replay_contract import SCOPE, ORDER, decisions, selector_from_source, step_counts, summarize, check_native_source
 from moe_baseline_report import row_hashes, slowest_timings
 from topology_config import resolve_dies
+from native_replay_runtime import native_replay_runtime
 
 ROOT=Path(__file__).resolve().parent
 
@@ -101,7 +102,6 @@ def main():
     import torch
     import torch.distributed as dist
     import torch_npu
-    from vllm.config import VllmConfig,set_current_vllm_config
     torch.npu.set_device(int(os.environ['LOCAL_RANK']));dist.init_process_group('gloo')
     rank,world=dist.get_rank(),dist.get_world_size();args.dies=resolve_dies(None,args.dies,world)
     if world not in (8,16,32,64):raise ValueError('real source mapping supports EP8/16/32/64')
@@ -109,26 +109,20 @@ def main():
     if meta['placement64']!=[e//6 for e in range(384)]:raise ValueError('native replay contract requires contiguous simulator placement, no EPLB')
     indices=list(range(len(meta['groups']))) if args.all_steps else (args.steps or [0,243])
     if len(indices)!=len(set(indices)) or any(i<0 or i>=len(meta['groups']) for i in indices):raise ValueError('invalid call indices')
-    with set_current_vllm_config(VllmConfig()):
+    with native_replay_runtime() as runtime_config:
+        print('MOE_REPLAY_NATIVE_CONFIG '+json.dumps(dict(rank=rank,**runtime_config),sort_keys=True),flush=True)
         from vllm_ascend.ops.fused_moe import token_dispatcher as native
         from vllm_ascend import ascend_forward_context as forward
-        from vllm_ascend.ascend_config import get_ascend_config
         from vllm_ascend.ops.fused_moe import moe_utils
         from vllm_ascend.ops.fused_moe.dataclass import moe_quant
         from vllm_ascend.quantization import utils as quant_utils
         from vllm_ascend.device import device_op
-        from vllm_ascend.device.hardware_profile import get_current_hardware_profile
         from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams,MoEMxfpParams
         from vllm_ascend.quantization.quant_type import QuantType
-        from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
         from hierarchical_ep import HierarchicalEP
         from native_replay_adapter import make_native,NativeReplay
         from real_moe_validation import expected_combine,check_combine
         from replay_numeric import expected_probe,check_probe,probe_values
-        profile=get_current_hardware_profile()
-        if profile.moe_comm_policy.name!='CAPACITY_AND_WORLD_SIZE':raise RuntimeError('requires reviewed A5 hardware policy')
-        if get_ascend_config().enable_fused_mc2 or get_dynamic_mx_quant_scale_alg()!=0:
-            raise RuntimeError('contract requires non-fused MoE and MX scale_alg=0; fused GEMM cannot be a dispatch-only baseline')
         native_root=Path(inspect.getfile(native)).resolve().parents[3]
         native_contract=check_native_source(native_root)
         choose,selector=selector_from_source(native_root)
@@ -139,14 +133,16 @@ def main():
             if actual!=row['native']:raise RuntimeError('imported native selector disagrees with source audit')
         files=[Path(inspect.getfile(module)) for module in (native,forward,device_op,moe_utils,moe_quant,quant_utils)]
         files += [ROOT/name for name in ('benchmark_moe_replay.py','native_replay_adapter.py','vllm_replay_contract.py',
-                  'real_moe_routes.py','real_moe_validation.py','moe_baseline_report.py','hierarchical_ep.py','replay_numeric.py')]
+                  'real_moe_routes.py','real_moe_validation.py','moe_baseline_report.py','hierarchical_ep.py','replay_numeric.py',
+                  'native_replay_runtime.py')]
         files += [args.library,args.library.parent/'libhep_device.so']
         source={str(path.name):sha256(path) for path in files}
         config={k:v for k,v in vars(args).items() if k not in ('steps','all_steps','output_dir','resume','archive','library')}
         env={k:os.environ.get(k) for k in ('HCCL_OP_EXPANSION_MODE','HCCL_ALGO','HCCL_BUFFSIZE','TASK_QUEUE_ENABLE',
             'ASCEND_LAUNCH_BLOCKING','HEP_REFERENCE_PLANNER','HEP_COMPACT64_PLANNER','HEP_PROFILE_PLAN','HEP_DEBUG_WAIT_POLLS')}
         identity=dict(config=config,world=world,archive_sha256=sha256(args.archive),source=source,
-                      torch=torch.__version__,torch_npu=torch_npu.__version__,environment=env,scope=SCOPE,native_contract=native_contract)
+                      torch=torch.__version__,torch_npu=torch_npu.__version__,environment=env,scope=SCOPE,
+                      native_contract=native_contract,native_runtime_config=runtime_config)
         signature=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()
         all_ids=[None]*world;dist.all_gather_object(all_ids,signature)
         if any(v!=signature for v in all_ids):raise RuntimeError('rank code/config/library/data mismatch')

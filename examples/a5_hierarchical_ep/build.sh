@@ -37,6 +37,7 @@ python3 "${source_dir}/test_tools.py"
 python3 "${source_dir}/test_moe_baseline_report.py"
 python3 "${source_dir}/test_real_moe_routes.py"
 python3 "${source_dir}/test_vllm_replay_contract.py"
+python3 "${source_dir}/test_native_replay_runtime.py"
 if python3 -c 'import torch' >/dev/null 2>&1; then
   g++ -std=c++17 -O2 -fPIC -shared "${source_dir}/test_codec.cc" -o "${output_dir}/libtest_codec.so"
   python3 "${source_dir}/test_codec.py" "${output_dir}/libtest_codec.so"
