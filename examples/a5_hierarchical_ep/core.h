@@ -35,7 +35,7 @@ enum DType : uint32_t { Fp32 = 0, Bf16 = 1, Fp8E4m3 = 2 };
 struct Config {
     uint32_t rank, world, tokens, width, topk, capacity, maxPaths, resources;
     uint32_t dispatchType = Fp32, combineType = Fp32;
-    uint64_t matrixRecordBytes = 0; // test-only raw wire stride; normal MoE stays zero
+    uint64_t matrixRecordBytes = 0; // raw matrix/native transport stride; hierarchical MoE stays zero
 };
 struct Header { uint32_t source, token, primary, reserved; };
 struct Route { int32_t rank, expert; float weight; };

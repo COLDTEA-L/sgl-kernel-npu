@@ -136,8 +136,12 @@ def main():
     p.add_argument('--library',type=Path,default=ROOT/'build_vector/libhierarchical_ep.so')
     p.add_argument('--output-dir',type=Path,required=True)
     p.add_argument('--resume',action='store_true')
+    p.add_argument('--integrated-ccu',action='store_true',help='exercise model-facing CCU dispatcher with native single-node processing')
+    p.add_argument('--nodes',help='physical node label for every EP rank; required with --integrated-ccu')
     p.add_argument('--diagnose-stages',action='store_true',help='instrument AIV stages and HEP adapter; diagnostic only, not performance results')
     args=p.parse_args()
+    if args.integrated_ccu and args.diagnose_stages:p.error('integrated replay is uninstrumented; use profiler for this path')
+    if args.integrated_ccu and os.environ.get('TASK_QUEUE_ENABLE')!='0':p.error('start all three backends with TASK_QUEUE_ENABLE=0')
     if args.diagnose_stages:os.environ['HEP_PROFILE_STAGES']='1'
     elif os.environ.get('HEP_PROFILE_STAGES')=='1':p.error('use --diagnose-stages to label instrumented results')
     if args.width<64 or args.width%64 or args.iterations<1 or args.warmup<0:p.error('width multiple64, positive iterations and nonnegative warmup required')
@@ -178,6 +182,9 @@ def main():
         files += [ROOT/name for name in ('benchmark_moe_replay.py','native_replay_adapter.py','vllm_replay_contract.py',
                   'real_moe_routes.py','real_moe_validation.py','moe_baseline_report.py','hierarchical_ep.py','replay_numeric.py',
                   'native_replay_runtime.py','moe_stage_timing.py')]
+        if args.integrated_ccu:
+            files += [ROOT/'integrated_replay_adapter.py']
+            files += [native_root/'vllm_ascend/ops/fused_moe'/name for name in ('ccu_dispatcher.py','ccu_config.py','ccu_transport.py')]
         files += [args.library,args.library.parent/'libhep_device.so']
         source={str(path.name):sha256(path) for path in files}
         config={k:v for k,v in vars(args).items() if k not in ('steps','all_steps','output_dir','resume','archive','library')}
@@ -223,19 +230,25 @@ def main():
         all_class,mc_class=make_native(native,hccl,args.mc2_capacity,world,rank,native_trace)
         dispatchers={method:(all_class(top_k=6,num_experts=384,num_local_experts=384//world) if method=='ALLTOALL' else mc_class())
                      for method in sorted({row['native'] for row in pending})}
-        ep=HierarchicalEP(token_bound,args.width,6,groups=[r//8 for r in range(world)],nodes=[r//8 for r in range(world)],
-            dies=args.dies,capacity=capacity,library=str(args.library.resolve()),enable_l1=True,
-            dispatch_dtype=dtype,combine_dtype=torch.bfloat16,dispatch_aiv=args.dispatch_aiv,combine_aiv=args.combine_aiv)
+        if args.integrated_ccu:
+            from integrated_replay_adapter import IntegratedReplay
+            hep=IntegratedReplay(args,hccl,dist.group.WORLD,world,rank,token_bound,capacity,quant)
+            ep=hep
+        else:
+            ep=HierarchicalEP(token_bound,args.width,6,groups=[r//8 for r in range(world)],nodes=[r//8 for r in range(world)],
+                dies=args.dies,capacity=capacity,library=str(args.library.resolve()),enable_l1=True,
+                dispatch_dtype=dtype,combine_dtype=torch.bfloat16,dispatch_aiv=args.dispatch_aiv,combine_aiv=args.combine_aiv)
+            hep=HepReplay(ep,args,dtype,device_op)
         if args.expect_single_group is not None and ep.schedule['single_group']!=args.expect_single_group:
             raise RuntimeError(f'unexpected execution schedule: {ep.schedule}')
-        hep=HepReplay(ep,args,dtype,device_op);stream=torch.npu.current_stream()
+        stream=torch.npu.current_stream()
         probe_columns=torch.linspace(0,args.width-1,33).long().unique()
         torch.npu.synchronize();dist.barrier()
         init_seconds=time.perf_counter()-startup
         init_all=[None]*world;dist.all_gather_object(init_all,init_seconds)
         if rank==0:
             write_json(args.output_dir/'initialization.json',dict(seconds_by_rank=init_all,context_creations_per_rank=1,
-                ccu_profiles_per_rank=3,token_bound=token_bound,record_capacity=capacity,signature=signature,schedule=ep.schedule))
+                ccu_profiles_per_rank=hep.profiles if args.integrated_ccu else 3,token_bound=token_bound,record_capacity=capacity,signature=signature,schedule=ep.schedule))
             print('MOE_REPLAY_INITIALIZED',json.dumps(dict(seconds=max(init_all),contexts_per_rank=1,calls=len(pending))),flush=True)
         expected_sequence=0
         events=[torch.npu.Event(enable_timing=True) for _ in range(3)]
@@ -343,9 +356,12 @@ def main():
                     status=ep.synchronize();metrics=ep.execution_metrics()
                     if status['sequence']!=expected_sequence:raise RuntimeError('sequence discontinuity')
                     if metrics['plan_calls']!=int(backend=='multipath'):raise RuntimeError('planner mode mismatch after policy switch')
-                    if metrics['payload_rounds']!=ep.schedule['combine_stages'] or metrics['cached_phases']!=ep.schedule['combine_stages']:
+                    if args.integrated_ccu and ep.schedule['integration']=='native_layout':
+                        if metrics['payload_rounds']!=1 or metrics['count_rounds'] or metrics['control_rounds']:
+                            raise RuntimeError('native-layout CCU unexpectedly repeated count/control exchange')
+                    elif metrics['payload_rounds']!=ep.schedule['combine_stages'] or metrics['cached_phases']!=ep.schedule['combine_stages']:
                         raise RuntimeError('Combine executed an unexpected transport schedule')
-                    if metrics['control_rounds']!=1 or metrics['count_rounds']!=0:
+                    if not (args.integrated_ccu and ep.schedule['integration']=='native_layout') and (metrics['control_rounds']!=1 or metrics['count_rounds']!=0):
                         raise RuntimeError('Combine lost the count-reuse control exchange')
                     if backend=='direct' and status['relay_bytes']:raise RuntimeError('direct published alternate bytes')
                 oracle_seconds+=time.perf_counter()-check_start

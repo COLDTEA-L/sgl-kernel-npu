@@ -23,6 +23,8 @@ struct Device {
     uint32_t profileStages = 0;
     uint32_t indexedMetadata = 1;
     uint32_t singleGroup = 0;
+    uint64_t transportMatrix = 0; // device int64 [world, world], native counts
+    uint32_t transportTranspose = 0;
     uint32_t localTokens = 0; // actual local input; config.tokens remains the common index bound
 };
 struct WaitTrace {
@@ -44,3 +46,5 @@ extern "C" void hep_mailbox_probe_launch(void*, hep::Device, uint32_t);
 extern "C" uint32_t hep_payload_implementation();
 // Bump when host/device by-value kernel arguments change.
 extern "C" uint32_t hep_device_protocol_version();
+
+extern "C" void hep_transport_launch(void*, hep::Device, uint64_t, uint64_t, uint64_t);

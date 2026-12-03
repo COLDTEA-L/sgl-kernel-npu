@@ -3,6 +3,18 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+// Native-layout byte transport. Configure collectively once on a fresh handle.
+// Matrix is DEVICE int64 [world,world] in records, identical on all ranks.
+// transpose=1 uses the Dispatch matrix in reverse for Combine. Row stride is
+// a 32-byte multiple (e.g. MX scale 160 bytes); payload is never re-quantized.
+// Calls enqueue on one caller stream. Producer submission order is the caller's
+// responsibility. Buffers/matrix must live until stream completion. Local D2D
+// staging into the registered CCU arena is INCLUDED in this operation.
+int hep_transport_abi(void);
+int hep_transport_configure(void* handle);
+int hep_transport(void* handle, void* stream, const void* input, void* output,
+    const void* matrix, uint64_t send_rows, uint64_t recv_rows, uint64_t row_bytes,
+    uint32_t transpose, uint32_t direct_only);
 uint32_t hep_root_bytes(void);
 int hep_get_root(void* root);
 const char* hep_last_error(void);

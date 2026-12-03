@@ -79,6 +79,7 @@ struct KernelConfig {
     const std::vector<Peer>* peers;
     const std::vector<uint64_t>* arenasAndTokens;
     uint32_t stages=2;
+    bool knownCounts=false;
 };
 // Two static transport profiles share this builder. Each invocation launches
 // only one profile. They fix metadata/gate sequencing at registration; runtime
@@ -147,7 +148,7 @@ CcuResult TransferBatchBody(CcuKernelArg opaque) {
         EMIT(ccu::EventWait(gate));
         sawEpoch();mark(phase,3);
         // Host-side builder condition: no runtime branch may skip a rendezvous.
-        const auto command=hep::TransportCommand(k.cachedCombine,phase);
+        const auto command=k.knownCounts?hep::PayloadOnly:hep::TransportCommand(k.cachedCombine,phase);
         if(command != hep::PayloadOnly) {
             for(uint32_t p=0;p<c.world;++p) if(p!=c.rank)
                 EMIT(ccu::NotifyRecord(k.peers->at(p).channels[0],readyNotify));
@@ -396,13 +397,13 @@ struct Runtime {
     ThreadHandle thread=0;
     aclrtStream routeStream=nullptr, spareStream=nullptr, setupStream=nullptr, callerStream=nullptr;
     std::vector<Peer> peers;
-    CcuKernelHandle fullCountsKernel=0,cachedCombineKernel=0,singleStageKernel=0;
+    CcuKernelHandle fullCountsKernel=0,cachedCombineKernel=0,singleStageKernel=0,transportKernel=0;
     std::vector<uint64_t> xnAddresses;
     std::vector<uint32_t> plannerCapacities;
     uint64_t token=0, sequence=0;
     int32_t deviceId=-1;
     uint32_t localDie=0;
-    bool dispatched=false,probeOnly=false,matrixMode=false,matrixPrepared=false;
+    bool dispatched=false,probeOnly=false,matrixMode=false,matrixPrepared=false,transportMode=false;
     std::mutex mutex;
 
     void* Pointer(uint64_t offset) const { return reinterpret_cast<void*>(device.arena+offset); }
@@ -696,6 +697,31 @@ struct Runtime {
             c.rank,device.singleGroup,hep::PayloadStages(device.singleGroup),hep::PayloadStages(device.singleGroup));
         std::fflush(stdout);
     }
+    void RegisterTransport() {
+        Require(!sequence&&!transportKernel,"transport setup must precede execution");
+        auto addresses=GatherHost(std::vector<uint64_t>{device.arena,token});
+        KernelConfig config{variables,gate,traceVariables,false,token,device.arena,
+            device.config,device.layout,&peers,&addresses};
+        config.stages=1;config.knownCounts=true;
+        const void* args[]={&config};
+        CHECK(HcommCcuKernelRegisterStart(instance));
+        CHECK(HcommCcuKernelRegister(instance,localDie,"NativeLayoutCcuTransport",
+            reinterpret_cast<const void*>(TransferBatch),args,1,&transportKernel));
+        CHECK(HcommCcuKernelRegisterEnd(instance));
+        uint32_t count=0;CHECK(HcommCcuGetTaskArgsNum(transportKernel,&count));
+        Require(count==0,"transport plan must come from AIV XN");
+        for(uint32_t i=0;i<hep::XnCount;++i) {
+            uint64_t address=0;CHECK(HcommCcuVariableGetAddr(variables,i,&address));
+            Require(address==device.xn[i],"transport registration changed shared XN");
+        }
+        for(uint32_t i=0;i<xnAddresses.size();++i) {
+            uint64_t address=0;CHECK(HcommCcuVariableGetAddr(variables,hep::XnCount+i,&address));
+            Require(address==xnAddresses[i],"transport registration changed peer XN");
+        }
+        uint64_t address=0;CHECK(HcommCcuEventGetAddr(gate,0,&address));
+        Require(address==device.gate,"transport registration changed gate");
+        transportMode=true;
+    }
     void Bind(void* stream) {
         int32_t current=-1;CHECK(aclrtGetDevice(&current));
         Require(current==deviceId,"runtime used on wrong device");
@@ -715,7 +741,7 @@ extern "C" int hep_create_v2(uint32_t rank,uint32_t world,uint32_t tokens,uint32
     uint32_t maxPaths,uint32_t l1,const char* manifest,const void* root,const void* metadataRoot,uint32_t dispatchType,uint32_t combineType,void** handle) {
     API_BEGIN
     Require(hep_payload_implementation()==HEP_VECTOR_PAYLOAD,"host/device payload build mismatch; check LD_LIBRARY_PATH and use separate processes");
-    Require(hep_device_protocol_version()==2,"host/device protocol mismatch; rebuild both shared libraries");
+    Require(hep_device_protocol_version()==3,"host/device protocol mismatch; rebuild both shared libraries");
     Require(handle&&groups&&nodes&&dies&&root&&metadataRoot,"null create argument"); *handle=nullptr;
     Require(world>=2&&rank<world&&tokens>0&&width>0&&topk>0&&capacity>0&&maxPaths>0,"invalid dimensions");
     Require(uint64_t(world)*world+2ULL*world<=UINT32_MAX,"resource index overflow");
@@ -781,7 +807,7 @@ extern "C" int hep_dispatch_v2(void* handle,void* stream,const void* hidden,cons
     auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);r.Bind(stream);
     Require(!r.probeOnly,"mailbox probe consumes this handle; close it and create a fresh runtime");
     Require(!r.dispatched,"combine must consume the previous dispatch before reuse");
-    Require(!r.matrixMode,"matrix handles cannot run MoE dispatch");
+    Require(!r.matrixMode&&!r.transportMode,"raw handles cannot run MoE dispatch");
     Require(!r.device.localTokens||(hidden&&ranks&&experts&&weights),"null nonempty dispatch input");
     const bool mx=r.device.config.dispatchType==hep::Fp8E4m3;
     Require(mx?((scales||!r.device.localTokens)&&outputScales):(!scales&&!outputScales),"MX dispatch requires both input/output scales; unquantized dispatch requires neither");
@@ -1116,7 +1142,7 @@ extern "C" int hep_prepare_iteration(void* handle,uint32_t tokens,uint32_t direc
     API_BEGIN
     Require(handle&&directOnly<=1,"invalid iteration arguments");
     auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);
-    Require(!r.dispatched&&!r.matrixMode&&!r.probeOnly,"prepare iteration requires a completed MoE pair");
+    Require(!r.dispatched&&!r.matrixMode&&!r.probeOnly&&!r.transportMode,"prepare iteration requires a completed MoE pair");
     Require(tokens<=r.device.config.tokens,"local tokens exceed registered bound");
     if(r.callerStream) r.Sync(r.callerStream);
     r.Sync(r.routeStream);
@@ -1128,5 +1154,44 @@ extern "C" int hep_prepare_iteration(void* handle,uint32_t tokens,uint32_t direc
     r.device.localTokens=tokens;r.device.directOnly=directOnly;
     // DispatchKernel clears its state and count-cache epoch before rebuilding
     // both count matrices. Do not reset XN/CKE or reuse a previous call's plan.
+    API_END
+}
+
+// Collective setup only. Raw transport and hierarchical MoE use separate handles.
+extern "C" int hep_transport_configure(void* handle) {
+    API_BEGIN
+    Require(handle,"null transport handle");
+    auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);
+    Require(!r.probeOnly&&!r.matrixMode&&!r.dispatched&&!r.transportMode&&!r.sequence,"transport requires a fresh handle");
+    r.RegisterTransport();
+    API_END
+}
+extern "C" int hep_transport_abi() {return 1;}
+extern "C" int hep_transport(void* handle,void* stream,const void* input,void* output,
+    const void* matrix,uint64_t sendRows,uint64_t recvRows,uint64_t rowBytes,
+    uint32_t transpose,uint32_t directOnly) {
+    API_BEGIN
+    Require(handle&&stream&&matrix,"null transport argument");
+    auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);r.Bind(stream);
+    Require(r.transportMode&&r.transportKernel,"configure raw transport before use");
+    const auto c=r.device.config;
+    const auto stride=std::max(hep::Stride(c),hep::CombineStride(c));
+    Require(rowBytes&&rowBytes%32==0&&rowBytes<=stride,"raw row bytes must be 32-byte aligned and fit arena");
+    Require(sendRows<=c.capacity&&recvRows<=c.capacity,"native transport capacity exceeded");
+    Require((!sendRows||input)&&(!recvRows||output),"null nonempty native buffer");
+    Require(transpose<=1&&directOnly<=1,"invalid transport flags");
+    Require(r.sequence<UINT64_MAX,"sequence exhausted");
+    auto d=r.device;d.transportMatrix=reinterpret_cast<uint64_t>(matrix);
+    d.transportTranspose=transpose;d.config.matrixRecordBytes=rowBytes;
+    d.directOnly=directOnly;d.reuseCounts=0;
+    // Native PyTorch buffers need not be CCU-registered. Local asynchronous
+    // staging is included in operator timings, never hidden as preparation.
+    if(sendRows) CHECK(aclrtMemcpyAsync(r.Pointer(d.layout.send),sendRows*rowBytes,
+        input,sendRows*rowBytes,ACL_MEMCPY_DEVICE_TO_DEVICE,stream));
+    CHECK(HcommCcuKernelLaunch(r.thread,r.transportKernel,nullptr,0));
+    hep_transport_launch(stream,d,r.sequence,sendRows,recvRows);
+    ++r.sequence;
+    if(recvRows) CHECK(aclrtMemcpyAsync(output,recvRows*rowBytes,r.Pointer(d.layout.recv),
+        recvRows*rowBytes,ACL_MEMCPY_DEVICE_TO_DEVICE,stream));
     API_END
 }

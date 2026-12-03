@@ -13,6 +13,7 @@
 #include "payload_pipeline.h"
 #endif
 #include "self_copy_plan.h"
+#include "transport_plan.h"
 __aicore__ inline uint64_t HepPlanClock() {
     // Diagnostic boundaries drain pending pipes; reported intervals include
     // boundary overhead. Never convert to us without verified SYS_CNT Hz.
@@ -126,7 +127,7 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
     ExchangeMark(d,m.state->phase,0);
     const bool combine=m.state->phase>=hep::CombinePrimary;
     const bool reuse=combine&&d.reuseCounts;
-    const uint64_t mode=hep::TransportCommand(reuse,uint32_t(m.state->phase)%2);
+    const uint64_t mode=d.transportMatrix?hep::PayloadOnly:hep::TransportCommand(reuse,uint32_t(m.state->phase)%2);
     if(reuse) {
         hep::RestoreCounts(c,m,CountCache(d,m.state->phase==hep::CombinePrimary?1:0),*CacheEpoch(d),dispatchEpoch);
         ++Metrics(d)->cachedPhases;
@@ -458,6 +459,30 @@ __aicore__ inline void SingleGroupCombine(hep::Device d,hep::CombineArgs a,uint6
 extern "C" void hep_matrix_launch(void* stream,hep::Device d,uint64_t epoch) {
     MatrixPlanKernel<<<1,nullptr,stream>>>(d,epoch);
 }
+// Native-layout transport: counts already gathered by native preprocessing.
+// A single payload gate; all address/error/Done handshakes remain unchanged.
+[[bisheng::core_ratio(0,1)]] __global__ __aicore__ void TransportKernel(
+    hep::Device d,uint64_t epoch,uint64_t sendRows,uint64_t recvRows) {
+    if(get_block_idx()) return;
+    Flush(d.arena);
+    auto m=GetMemory(d);
+    hep::Store(m.state,hep::State{});
+    hep::Store(Metrics(d),hep::Metrics{});
+    Metrics(d)->aivBlocks=1;
+    m.state->phase=hep::DispatchExpand;
+    hep::LoadTransportMatrix(d.config,m,
+        reinterpret_cast<__gm__ const int64_t*>(d.transportMatrix),
+        d.transportTranspose,sendRows,recvRows);
+    Exchange(d,epoch,0);
+    Flush(d.arena);
+    // Do not let an asynchronous model forward consume an invalid receive
+    // buffer. Peer errors first rendezvous through the normal CCU protocol.
+    if(m.state->error) AscendC::Trap();
+}
+extern "C" void hep_transport_launch(void* stream,hep::Device d,uint64_t epoch,
+    uint64_t sendRows,uint64_t recvRows) {
+    TransportKernel<<<1,nullptr,stream>>>(d,epoch,sendRows,recvRows);
+}
 extern "C" void hep_dispatch_fused_launch(void* stream,hep::Device d,hep::DispatchArgs a,uint64_t epoch) {
     DispatchKernel<<<d.dispatchCores,nullptr,stream>>>(d,a,epoch);
 }
@@ -495,4 +520,4 @@ extern "C" void hep_mailbox_probe_launch(void* stream,hep::Device d,uint32_t rou
 }
 
 extern "C" uint32_t hep_payload_implementation() { return HEP_VECTOR_PAYLOAD; }
-extern "C" uint32_t hep_device_protocol_version() { return 2; }
+extern "C" uint32_t hep_device_protocol_version() { return 3; }
