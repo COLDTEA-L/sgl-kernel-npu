@@ -157,7 +157,7 @@ def main():
         source={str(path.name):sha256(path) for path in files}
         config={k:v for k,v in vars(args).items() if k not in ('steps','all_steps','output_dir','resume','archive','library')}
         env={k:os.environ.get(k) for k in ('HCCL_OP_EXPANSION_MODE','HCCL_ALGO','HCCL_BUFFSIZE','TASK_QUEUE_ENABLE',
-            'ASCEND_LAUNCH_BLOCKING','HEP_REFERENCE_PLANNER','HEP_COMPACT64_PLANNER','HEP_PROFILE_PLAN','HEP_PROFILE_STAGES','HEP_DEBUG_WAIT_POLLS')}
+            'ASCEND_LAUNCH_BLOCKING','HEP_REFERENCE_PLANNER','HEP_COMPACT64_PLANNER','HEP_PROFILE_PLAN','HEP_PROFILE_STAGES','HEP_REFERENCE_METADATA','HEP_DEBUG_WAIT_POLLS')}
         identity=dict(config=config,world=world,archive_sha256=sha256(args.archive),source=source,
                       torch=torch.__version__,torch_npu=torch_npu.__version__,environment=env,scope=SCOPE,
                       native_contract=native_contract,native_runtime_config=runtime_config)

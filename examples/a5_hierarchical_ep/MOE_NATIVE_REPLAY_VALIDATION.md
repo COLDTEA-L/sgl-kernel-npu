@@ -177,6 +177,65 @@ summary 的 `comparisons` 故意为空，**不能把诊断总耗时当成收益�
 若插桩异常，保留具体 rank/core/traceback，不跳过不完整记录或替换时钟单位。
 硬件占比出来后再确定优化对象；不能仅凭代码循环估计这 51 ms 的构成。
 
+## 2b. 返回映射复用与并行准备版验收（新增）
+
+本版目标是降低完整算子耗时，最终与原生同语义基线比较。**尚无本版硬件性能数据，不能宣称已达到原生性能。**
+
+改动：
+
+- Dispatch 按连续 token/接收记录划分到全部 AIV 核，先计数、小型前缀和，再并行写描述符。
+  首副本/fanout 按 top-k 的实际目标枚举，去掉逐 peer 扫描全部 token 的外层循环。
+- 同时保存本轮的三套返回映射。Combine 直接复用，不再两次清全局索引、重新分组、构建链表；
+  只恢复已校验的计数、并行发布返回头部、按缓存映射归并。缓存受本轮 Dispatch epoch 约束。
+- 保持 peer-major 顺序以及每个 token 的贡献者次序。单个 peer 内不同 token 的返回排列可改变，
+  但最终 token/专家归属及输出不变；不存在跨调用静态路由缓存或 CPU 选路。
+- fanout payload 每核只访问自己负责的输出记录，不再每核遍历全部源记录和 fanout 链表。
+- 归并 tile 从 1024 提升到 4096 元素；payload UB 为 `[0,32768)` 与 `[65536,131136)`，
+  保留 planner 的 `[32768,65536)`。不改变 FP32 累加、BF16 舍入或 MXFP8 scale 格式。
+- 多核相邻元数据采用 SDK `WriteGmBypassDCache`，计数 scratch 按核隔离，屏障保持可见性。
+  已核对 SDK 对 A5 的实现；仍需 NPU 多轮正确性验证，CPU 测试不能代替缓存一致性验证。
+- CCU direct/relay、IO die 转发、阶段数、gate 数及原来的 sequence 计算保持一致。
+  支持单机和多机逻辑组，未用原生通信替换自研通信。top-k >16 自动用原元数据路径。
+
+参考方式：原生 `TokenDispatcherWithAll2AllV` 保存 dispatch 的 permutation mapping 给 combine；
+MoonEP NPU `combine.py` 接收规划阶段产生的 `dst/dup_groups/dup_loffs`。
+本版参考“正向建立映射、反向复用”的结构，没有照搬 CUDA warp 或改用 SHMEM 通信。
+
+先做第 1 步编译（新增 `INDEXED_METADATA_PASS`、`INDEXED_PAYLOAD_PASS`），再做第 2 步冒烟。
+要求 `HEP_METADATA_PROFILE indexed=1 parallel_prepare=1`、vector 的 `tile_elements=4096`，
+原有 oracle、跨调用复用、sequence 全部通过。多机 CPU 覆盖 EP8/16/32/64/128，不能标为多机上卡通过。
+
+冒烟通过后，先跑第 2a 步的新版本诊断，与保留的 a605a88 诊断对照。
+indexed 的 prepare 区间现在包含并行计数、内部屏障、前缀和及并行写入，不再全部是 core 0 串行工作。
+同时检查 Dispatch、Combine 和完整 pair，防止仅把成本前移。
+
+需要同版本元数据对照时，在第 2a 命令前设置 `HEP_REFERENCE_METADATA=1`，并使用新的输出目录。
+此时要求 `indexed=0`，保留旧的串行准备；归并 tile 和 fanout payload 使用本版实现，
+因此该对照只隔离元数据改动，不能称为完全复现旧提交。
+各 rank 的元数据模式必须一致，创建握手会校验；此变量也进入回放签名。
+
+正式性能必须关闭诊断。沿用第 2 步的设备/NIC 环境，在 4/8/16 核中测量，不凭猜测选核数：
+
+```bash
+unset HEP_PROFILE_STAGES HEP_PROFILE_PLAN HEP_REFERENCE_METADATA
+for cores in 4 8 16; do
+  for dtype in bf16 mxfp8; do
+    torchrun --standalone --nproc_per_node=8 benchmark_moe_replay.py \
+      --steps 243 0 2 --dtype "$dtype" --native-quant-type W4A8MXFP \
+      --dies 0,0,0,0,1,1,1,1 --width 5120 \
+      --dispatch-aiv "$cores" --combine-aiv "$cores" \
+      --library "$PWD/build_vector/libhierarchical_ep.so" --warmup 10 --iterations 100 \
+      --output-dir "logs/moe_native_replay/indexed_${dtype}_aiv${cores}"
+  done
+done
+```
+
+报告每个 case 的三组 Dispatch/Combine/pair，以及 `direct_vs_native`、`multipath_vs_native`、
+`multipath_vs_direct`。不要只报告 Combine 加速比或微基准收益。
+目标是两种 dtype 的完整 pair 对 native 不劣；小于 1% 的差异须用独立重复运行确认，
+不能凭单轮噪声宣称达标。挑选核数的三例只能作为筛选，最终结论仍需第 3/4 步全量验证。
+若仍明显落后，先回传新诊断与未插桩结果，继续定位；不隐去负结果或转用 native 冒充自研。
+
 ## 3. 同进程跑全部 259 次，支持续跑
 
 第 2 步通过后执行；每个 dtype 仅一次 torchrun。

@@ -25,8 +25,8 @@ struct Rank {
     std::vector<int32_t> routes,experts,ids;
     uint64_t valid=0;
     Rank(uint32_t rank,uint32_t world,uint32_t groupSize,uint32_t capacity=0,uint32_t width=7,
-         uint32_t dispatchType=hep::Fp32,uint32_t combineType=hep::Fp32)
-        : c{rank,world,3,width,6,capacity?capacity:world*3*6,3,world*world+2*world,dispatchType,combineType} {
+         uint32_t dispatchType=hep::Fp32,uint32_t combineType=hep::Fp32,uint32_t tokenCount=3)
+        : c{rank,world,tokenCount,width,6,capacity?capacity:world*tokenCount*6,3,world*world+2*world,dispatchType,combineType} {
         send.resize(c.capacity*std::max(hep::Stride(c),hep::CombineStride(c)));recv.resize(send.size());
         accum.resize(c.capacity*hep::AccumStride(c));
         counts.resize(hep::CountPitch(c));matrix.resize(world*hep::CountPitch(c));offsets.resize(2*world);

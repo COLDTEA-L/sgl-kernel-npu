@@ -3,6 +3,7 @@
 #define HEP_FN __aicore__ inline
 #define HEP_GM __gm__
 #define HEP_LOCAL __ubuf__
+#define HEP_DEVICE_META 1
 #include "device.h"
 #include "parallel.h"
 #ifndef HEP_VECTOR_PAYLOAD
@@ -157,7 +158,7 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
     if(trace) trace->phase=m.state->phase;
     const auto beforeBytes=m.state->relayBytes,beforeFlows=m.state->relayFlows;
     // Reserved per-core UB slice, used only by scalar planner on core 0.
-    // Payload engines use UB below 32768 and drain before every phase barrier.
+    // Payload engines skip UB [32768,65536) and drain before every phase barrier.
     // No TPipe setup or extra launch per phase.
     constexpr uint32_t plannerUbOffset=32768;
     static_assert(plannerUbOffset+sizeof(hep::FastWork)<=65536,"planner UB reservation");
@@ -234,6 +235,40 @@ __aicore__ inline void StageEnd(hep::Device d,uint32_t op) {
     t->value[op][get_block_idx()][17]=1;
     Flush(d.arena);
 }
+__aicore__ inline hep::IndexedPlan GetIndexed(hep::Device d) {
+    return hep::IndexedMemory(d.config,d.arena+d.layout.indexed);
+}
+__aicore__ inline void IndexedDispatch(hep::Device d,hep::Memory m,hep::Work w,hep::DispatchArgs a) {
+    auto c=d.config;c.tokens=d.localTokens;auto p=GetIndexed(d);
+    auto* ranks=reinterpret_cast<__gm__ int32_t*>(a.ranks);
+    auto* experts=reinterpret_cast<__gm__ int32_t*>(a.experts);
+    auto* weights=reinterpret_cast<__gm__ float*>(a.weights);
+    hep::CountPrimary(c,m,p,ranks,experts,weights,a.scales!=0,get_block_idx(),get_block_num());
+    Barrier(d);
+    if(!get_block_idx()) {hep::PrefixMeta(c,m,p,get_block_num(),hep::DispatchPrimary);p.sizes[2]=m.state->packed;}
+    Barrier(d);
+    hep::EmitPrimary(c,m,w,p,ranks,experts,weights,get_block_idx(),get_block_num());
+}
+__aicore__ inline void IndexedFanout(hep::Device d,hep::Memory m,hep::Work w) {
+    auto p=GetIndexed(d);
+    hep::CountFanout(d.config,m,p,get_block_idx(),get_block_num());Barrier(d);
+    if(!get_block_idx()) {p.sizes[0]=m.state->received;hep::PrefixMeta(d.config,m,p,get_block_num(),hep::DispatchExpand);}
+    Barrier(d);hep::EmitFanout(d.config,m,w,p,get_block_idx(),get_block_num());
+}
+__aicore__ inline void IndexedExperts(hep::Device d,hep::Memory m,hep::Work w,hep::DispatchArgs a) {
+    auto p=GetIndexed(d);
+    hep::CountExperts(d.config,m,p,a.outputScales!=0,get_block_idx(),get_block_num());Barrier(d);
+    if(!get_block_idx()) {
+        p.sizes[1]=m.state->received;hep::PrefixMeta(d.config,m,p,get_block_num(),hep::DispatchExpand,true);
+        *reinterpret_cast<__gm__ uint64_t*>(a.count)=m.state->error?0:m.state->experts;
+    }
+    Barrier(d);hep::EmitExperts(d.config,m,w,p,reinterpret_cast<__gm__ int32_t*>(a.ids),get_block_idx(),get_block_num());
+}
+__aicore__ inline void IndexedReverse(hep::Device d,hep::Memory m,hep::Work w,bool secondary,uint64_t epoch) {
+    auto p=GetIndexed(d);
+    if(!get_block_idx()) hep::BeginReverse(d.config,m,p,secondary,CountCache(d,secondary?0:1),*CacheEpoch(d),epoch);
+    Barrier(d);hep::EmitReverse(d.config,m,w,secondary?p.secondary:p.primary,get_block_idx(),get_block_num());
+}
 [[bisheng::core_ratio(0,1)]] __global__ __aicore__ void DispatchKernel(hep::Device d,hep::DispatchArgs a,uint64_t epoch) {
     const auto core=get_block_idx(),cores=get_block_num();
     Flush(d.arena);auto m=GetMemory(d);auto w=GetWork(d);
@@ -242,9 +277,10 @@ __aicore__ inline void StageEnd(hep::Device d,uint32_t op) {
         hep::Store(m.state,hep::State{});hep::Store(Metrics(d),hep::Metrics{});
         Metrics(d)->aivBlocks=cores;*CacheEpoch(d)=0;
         auto local=d.config;local.tokens=d.localTokens;
-        hep::PrepareDispatch(local,m,w,reinterpret_cast<__gm__ int32_t*>(a.ranks),
+        if(!d.indexedMetadata) hep::PrepareDispatch(local,m,w,reinterpret_cast<__gm__ int32_t*>(a.ranks),
             reinterpret_cast<__gm__ int32_t*>(a.experts),reinterpret_cast<__gm__ float*>(a.weights),a.scales!=0);
     }
+    if(d.indexedMetadata) IndexedDispatch(d,m,w,a);
     StageMark(d,0,1);
     Barrier(d);StageMark(d,0,2);if(m.state->error==hep::DeviceTimeout) return;
     HEP_PAYLOAD(CopyDispatch)(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.hidden),
@@ -254,8 +290,10 @@ __aicore__ inline void StageEnd(hep::Device d,uint32_t op) {
     StageMark(d,0,5);
     bool exchanged=false;
     if(core==0) exchanged=Exchange(d,epoch,0);
+    if(d.indexedMetadata) Barrier(d);
     StageMark(d,0,6);
-    if(core==0&&exchanged) hep::PrepareFanout(d.config,m,w);
+    if(d.indexedMetadata) IndexedFanout(d,m,w);
+    else if(core==0&&exchanged) hep::PrepareFanout(d.config,m,w);
     StageMark(d,0,7);
     Barrier(d);StageMark(d,0,8);if(m.state->error==hep::DeviceTimeout) return;
     HEP_PAYLOAD(CopyFanout)(d.config,m,w,core,cores);
@@ -263,8 +301,12 @@ __aicore__ inline void StageEnd(hep::Device d,uint32_t op) {
     if(core==0) hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
     StageMark(d,0,11);
     if(core==0) exchanged=Exchange(d,epoch,0);
+    if(d.indexedMetadata) Barrier(d);
     StageMark(d,0,12);
-    if(core==0&&exchanged) {
+    if(d.indexedMetadata) {
+        IndexedExperts(d,m,w,a);
+        if(core==0&&!m.state->error) *CacheEpoch(d)=epoch;
+    } else if(core==0&&exchanged) {
             hep::PrepareExperts(d.config,m,w,reinterpret_cast<__gm__ int32_t*>(a.ids),
                 reinterpret_cast<__gm__ uint64_t*>(a.count),a.outputScales!=0);
             if(!m.state->error) *CacheEpoch(d)=epoch;
@@ -281,8 +323,9 @@ __aicore__ inline void StageEnd(hep::Device d,uint32_t op) {
     StageBegin(d,1);StageMark(d,1,0);
     if(core==0) {
         hep::Store(Metrics(d),hep::Metrics{});Metrics(d)->aivBlocks=cores;
-        hep::PrepareReduction(d.config,m,w,false);
+        if(!d.indexedMetadata) hep::PrepareReduction(d.config,m,w,false);
     }
+    if(d.indexedMetadata) {IndexedReverse(d,m,w,false,dispatchEpoch);w=hep::ReverseWork(w,GetIndexed(d).primary);}
     StageMark(d,1,1);
     Barrier(d);StageMark(d,1,2);if(m.state->error==hep::DeviceTimeout) return;
     HEP_PAYLOAD(ReduceWire)(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.input),a.weighted!=0,false,core,cores);
@@ -291,8 +334,10 @@ __aicore__ inline void StageEnd(hep::Device d,uint32_t op) {
     StageMark(d,1,5);
     bool exchanged=false;
     if(core==0) exchanged=Exchange(d,epoch,dispatchEpoch);
+    if(d.indexedMetadata) Barrier(d);
     StageMark(d,1,6);
-    if(core==0&&exchanged) hep::PrepareReduction(d.config,m,w,true);
+    if(d.indexedMetadata) {IndexedReverse(d,m,w,true,dispatchEpoch);w=hep::ReverseWork(w,GetIndexed(d).secondary);}
+    else if(core==0&&exchanged) hep::PrepareReduction(d.config,m,w,true);
     StageMark(d,1,7);
     Barrier(d);StageMark(d,1,8);if(m.state->error==hep::DeviceTimeout) return;
     HEP_PAYLOAD(ReduceWire)(d.config,m,w,nullptr,false,true,core,cores);
@@ -300,9 +345,13 @@ __aicore__ inline void StageEnd(hep::Device d,uint32_t op) {
     if(core==0) hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
     StageMark(d,1,11);
     if(core==0) exchanged=Exchange(d,epoch,dispatchEpoch);
+    if(d.indexedMetadata) Barrier(d);
     StageMark(d,1,12);
-    if(core==0&&exchanged) {
-            auto local=d.config;local.tokens=d.localTokens;hep::PrepareFinal(local,m,w);
+    if(d.indexedMetadata) {
+        if(core==0&&m.state->received!=GetIndexed(d).sizes[2]) m.state->error=hep::BadRecord;
+        w=hep::ReverseWork(w,GetIndexed(d).final);
+    } else if(core==0&&exchanged) {
+        auto local=d.config;local.tokens=d.localTokens;hep::PrepareFinal(local,m,w);
     }
     StageMark(d,1,13);
     Barrier(d);StageMark(d,1,14);if(m.state->error==hep::DeviceTimeout) return;

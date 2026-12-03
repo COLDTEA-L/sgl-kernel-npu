@@ -1,5 +1,6 @@
 #pragma once
 #include "core.h"
+#include "indexed_plan.h"
 namespace hep {
 // Each core owns a 256-byte record, avoiding shared scalar-cache lines.
 constexpr uint32_t StageTimingCores = 16, StageTimingSlots = 32;
@@ -7,7 +8,7 @@ struct StageTiming { uint64_t value[2][StageTimingCores][StageTimingSlots]; };
 struct Layout {
     uint64_t send, recv, accum, counts, matrix, offsets, index, mapping, state,
         choices, loads, paths, capacities, groups, nodes, xnMap, lastChoices, metrics, countCache, cacheEpoch, control, controlMatrix,
-        tasks, heads, tails, next, waitTrace, fastTopology, planTiming, stageTiming, bytes;
+        tasks, heads, tails, next, waitTrace, fastTopology, planTiming, stageTiming, indexed, bytes;
 };
 struct Device {
     Config config;
@@ -19,6 +20,7 @@ struct Device {
     uint32_t dispatchCores = 1, combineCores = 1, reuseCounts = 1;
     uint32_t profilePlan = 0;
     uint32_t profileStages = 0;
+    uint32_t indexedMetadata = 1;
     uint32_t localTokens = 0; // actual local input; config.tokens remains the common index bound
 };
 struct WaitTrace {

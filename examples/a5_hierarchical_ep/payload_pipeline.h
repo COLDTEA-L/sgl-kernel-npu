@@ -1,13 +1,16 @@
 #pragma once
 #include "payload_schedule.h"
 
-// Per-core UB [0, 28672+64); the planner owns [32768, ...). These engines are
+// Payload UB uses [0,32768) and [65536,131136); planner [32768,65536) stays reserved. These engines are
 // phase-scoped and must Drain before a barrier, planner entry or UB reuse.
 namespace hep {
 namespace payload {
 using namespace AscendC;
-constexpr uint32_t ZeroOffset=28672;
-static_assert(ZeroOffset+64<=32768,"payload must not overlap planner UB");
+constexpr uint32_t InputBytes=PayloadTileElements*4;
+constexpr uint32_t TmpOffset=65536,AccumOffset=TmpOffset+InputBytes;
+constexpr uint32_t OutputOffset=AccumOffset+2*InputBytes;
+constexpr uint32_t ZeroOffset=OutputOffset+4*PayloadTileElements;
+static_assert(2*InputBytes<=32768&&ZeroOffset+64<=192*1024,"payload/planner UB partition");
 template<class T> HEP_FN LocalTensor<T> UB(uint32_t off,uint32_t n) {
     return LocalTensor<T>(TPosition::VECCALC,off,n);
 }
@@ -67,8 +70,8 @@ struct CopyEngine : Padding {
 };
 
 struct ReduceEngine : Padding {
-    // Inputs 0..8192, tmp 8192..12288, two FP32 accumulators 12288..20480,
-    // BF16 output banks 20480..24576. Independent banks allow next-tile
+    // Two input banks, tmp, two FP32 accumulators and BF16 output banks.
+    // Planner's UB reservation is skipped. Independent banks allow next-tile
     // vector work to run while the previous tile's MTE3 store is pending.
     uint32_t n=0,type=0,outBank=1,inBank=0,pendingBank=0;
     float pendingWeight=1;
@@ -78,7 +81,7 @@ struct ReduceEngine : Padding {
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0);SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
         SetFlag<HardEvent::MTE3_V>(EVENT_ID2);SetFlag<HardEvent::MTE3_V>(EVENT_ID3);
     }
-    HEP_FN LocalTensor<float> Acc() {return UB<float>(12288+outBank*4096,PayloadTileElements);}
+    HEP_FN LocalTensor<float> Acc() {return UB<float>(AccumOffset+outBank*InputBytes,PayloadTileElements);}
     HEP_FN TEventID OutEvent() {return outBank?EVENT_ID3:EVENT_ID2;}
     HEP_FN void Begin(uint32_t count,uint32_t dtype) {
         n=count;type=dtype;outBank^=1;
@@ -89,10 +92,10 @@ struct ReduceEngine : Padding {
         if(!pending) return;
         const auto ev=Event(pendingBank);
         WaitFlag<HardEvent::MTE2_V>(ev);
-        auto tmp=UB<float>(8192,PayloadTileElements);
-        auto values=UB<float>(pendingBank*4096,PayloadTileElements);
+        auto tmp=UB<float>(TmpOffset,PayloadTileElements);
+        auto values=UB<float>(pendingBank*InputBytes,PayloadTileElements);
         if(type==Bf16) {
-            Cast(tmp,UB<bfloat16_t>(pendingBank*4096,PayloadTileElements),AscendC::RoundMode::CAST_NONE,n);
+            Cast(tmp,UB<bfloat16_t>(pendingBank*InputBytes,PayloadTileElements),AscendC::RoundMode::CAST_NONE,n);
             PipeBarrier<PIPE_V>();values=tmp;
         }
         // Keep multiplication and addition separate, in contributor order.
@@ -107,8 +110,8 @@ struct ReduceEngine : Padding {
         // Start loading the NEXT contributor before consuming the pending one.
         const uint32_t b=inBank;const auto ev=Event(b);
         WaitFlag<HardEvent::V_MTE2>(ev);
-        if(type==Bf16) Load(UB<bfloat16_t>(b*4096,PayloadTileElements),src,n);
-        else Load(UB<float>(b*4096,PayloadTileElements),src,n);
+        if(type==Bf16) Load(UB<bfloat16_t>(b*InputBytes,PayloadTileElements),src,n);
+        else Load(UB<float>(b*InputBytes,PayloadTileElements),src,n);
         SetFlag<HardEvent::MTE2_V>(ev);
         Consume();
         pending=true;pendingBank=b;pendingWeight=weight;pendingMultiply=multiply;inBank^=1;
@@ -117,7 +120,7 @@ struct ReduceEngine : Padding {
         Consume();
         const auto ev=OutEvent();
         if(type==Bf16) {
-            auto output=UB<bfloat16_t>(20480+outBank*2048,PayloadTileElements);
+            auto output=UB<bfloat16_t>(OutputOffset+outBank*PayloadTileElements*2,PayloadTileElements);
             Cast(output,Acc(),AscendC::RoundMode::CAST_RINT,n);
             SetFlag<HardEvent::V_MTE3>(ev);WaitFlag<HardEvent::V_MTE3>(ev);
             StoreData(dst,output,n);

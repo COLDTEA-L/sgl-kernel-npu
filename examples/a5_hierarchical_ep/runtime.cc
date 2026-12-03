@@ -462,7 +462,8 @@ struct Runtime {
         l.waitTrace=take(sizeof(hep::WaitTrace));
         l.fastTopology=take(sizeof(hep::FastTopology));
         l.planTiming=take(sizeof(hep::PlanTiming));
-        l.stageTiming=take(sizeof(hep::StageTiming));l.bytes=total;
+        l.stageTiming=take(sizeof(hep::StageTiming));
+        l.indexed=take(hep::IndexedLayout(c).bytes);l.bytes=total;
         const char* profile=std::getenv("HEP_PROFILE_PLAN");
         device.profilePlan=profile && std::strcmp(profile,"1")==0;
         const char* stages=std::getenv("HEP_PROFILE_STAGES");
@@ -687,7 +688,8 @@ struct Runtime {
         }
         std::printf("HEP_REGISTER_PASS rank=%u kernels=3 die=%u shared_mapping_stable=1 command_variables=%u notify_slots_used=%u address_error_mask=%u static_profiles=1 ordered_mmio=1 self_copy=ccu_grouped self_overlap=1\n",
             c.rank,die,variablesCount,hep::channel::SlotsUsed,unsigned(hep::channel::AddressAndErrorMask));
-        std::printf("HEP_PAYLOAD_PROFILE rank=%u impl=%s tile_elements=1024 copy_tile_bytes=8192 double_buffer=%u planner_ub_offset=32768 phase_barriers=retained\n",c.rank,HEP_VECTOR_PAYLOAD?"vector":"scalar",unsigned(HEP_VECTOR_PAYLOAD));
+        std::printf("HEP_PAYLOAD_PROFILE rank=%u impl=%s tile_elements=4096 copy_tile_bytes=8192 double_buffer=%u planner_ub_offset=32768 phase_barriers=retained\n",c.rank,HEP_VECTOR_PAYLOAD?"vector":"scalar",unsigned(HEP_VECTOR_PAYLOAD));
+        std::printf("HEP_METADATA_PROFILE rank=%u indexed=%u reverse_maps=dispatch_scoped parallel_prepare=%u\n",c.rank,device.indexedMetadata,device.indexedMetadata);
         std::printf("HEP_EXECUTION_PROFILE rank=%u mode=fused aiv_launches=1 ccu_launches=1 runtime_hccl_calls=0 planning_stages=1 configurable_aiv=1 count_reuse_available=1 node_global_target_planner=1\n",c.rank);
         std::fflush(stdout);
     }
@@ -740,7 +742,9 @@ extern "C" int hep_create_v2(uint32_t rank,uint32_t world,uint32_t tokens,uint32
     uint64_t hash=1469598103934665603ULL;
     for(auto* v:{&group,&node,&die}) for(auto x:*v) {hash^=x;hash*=1099511628211ULL;}
     hash^=dispatchType;hash*=1099511628211ULL;hash^=combineType;hash*=1099511628211ULL;
-    std::vector<uint64_t> signature{world,tokens,width,topk,capacity,maxPaths,l1,hash,r.device.debugWaitPolls};
+    const char* referenceMeta=std::getenv("HEP_REFERENCE_METADATA");
+    r.device.indexedMetadata=topk<=hep::MetaTopK&&!(referenceMeta&&std::strcmp(referenceMeta,"1")==0);
+    std::vector<uint64_t> signature{world,tokens,width,topk,capacity,maxPaths,l1,hash,r.device.debugWaitPolls,r.device.indexedMetadata};
     auto signatures=r.GatherHost(signature);
     for(uint32_t p=0;p<world;++p) Require(std::equal(signature.begin(),signature.end(),signatures.begin()+p*signature.size()),"rank configuration mismatch");
     CHECK(aclrtCreateStream(&r.routeStream));

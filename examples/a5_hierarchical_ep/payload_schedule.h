@@ -3,7 +3,7 @@
 namespace hep {
 // Shared by the device pipeline and CPU address/ordering oracle. Output owners
 // retain the original 512-byte boundaries; DMA never rounds a GM write up.
-constexpr uint32_t PayloadTileElements = 1024;
+constexpr uint32_t PayloadTileElements = 4096;
 constexpr uint32_t PayloadCopyBytes = 8192;
 template<class Engine>
 HEP_FN void CopySlice(Engine& e, HEP_GM uint8_t* dst, HEP_GM const uint8_t* src,
@@ -40,16 +40,10 @@ HEP_FN void ScheduleFanout(Config c,Memory m,Work w,uint32_t core,uint32_t cores
     if(m.state->error) return;
     const auto stride=Stride(c),bytes=m.state->packed*stride;
     const auto begin=WorkBegin(bytes,core,cores),end=WorkBegin(bytes,core+1,cores);
-    // Visit a source tile once, then its destinations. Each core keeps the
-    // original disjoint 512-byte ownership, including boundary fragments.
-    for(uint64_t src=0;src<m.state->received;++src) {
-        if(w.head[src]==End) continue;
-        for(uint64_t off=0;off<stride;off+=PayloadCopyBytes) {
-            const auto n=Min(stride-off,PayloadCopyBytes);
-            for(uint32_t row=w.head[src];row!=End;row=w.next[row])
-                CopySlice(e,m.send,m.recv+src*stride+off,uint64_t(row)*stride+off,n,begin,end);
-        }
-    }
+    // Visit only this worker's output rows. The old source-major traversal
+    // walked every source/fanout list on every core, even for disjoint slices.
+    for(uint64_t row=begin/stride;row<m.state->packed&&row*stride<end;++row)
+        CopySlice(e,m.send,m.recv+uint64_t(w.task[row])*stride,row*stride,stride,begin,end);
 }
 template<class Engine>
 HEP_FN void ScheduleExperts(Config c,Memory m,Work w,HEP_GM uint8_t* output,

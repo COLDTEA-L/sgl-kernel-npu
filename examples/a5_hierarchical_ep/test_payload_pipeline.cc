@@ -55,7 +55,11 @@ inline void PipelineReduceFinal(Config c,Memory m,Work w,uint8_t* output,uint32_
 #define ReduceWire PipelineReduceWire
 #define ReduceFinal PipelineReduceFinal
 #define HEP_PARALLEL_NO_MAIN
+#ifdef HEP_TEST_INDEXED
+#include "test_indexed_plan.cc"
+#else
 #include "test_parallel.cc"
+#endif
 int main() {
     try {
         CacheErrors();
@@ -64,7 +68,7 @@ int main() {
             ParallelCase(8,4,65,dtype,cores,false);
             ParallelCase(32,8,129,dtype,cores,false);
         }
-        for(uint32_t width:{1U,7U,31U,33U,1023U,1024U,1025U,8193U})
+        for(uint32_t width:{1U,7U,31U,33U,1023U,1024U,1025U,4095U,4096U,4097U,8193U})
             ParallelCase(3,2,width,hep::Bf16,4,false,true);
         ParallelCase(16,8,64,hep::Fp8E4m3,8,false);
         ParallelCase(64,8,33,hep::Bf16,8,false);
