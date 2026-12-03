@@ -547,8 +547,7 @@ HEP_FN void PreparePlan(Config c,Memory m) {
     }
     m.state->received = m.state->error ? 0 : received;
 }
-HEP_FN void Plan(Config c, Memory m, bool multipath = true, HEP_GM PlanStats* stats = nullptr) {
-    PreparePlan(c,m);
+HEP_FN void PlanRoutes(Config c, Memory m, bool multipath, HEP_GM PlanStats* stats) {
     DirectPlan(c,m,multipath);
     PlanStats report{};
     if(multipath) {
@@ -588,5 +587,8 @@ HEP_FN void Plan(Config c, Memory m, bool multipath = true, HEP_GM PlanStats* st
     }
     if(stats) Store(stats,report);
 
+}
+HEP_FN void Plan(Config c,Memory m,bool multipath=true,HEP_GM PlanStats* stats=nullptr) {
+    PreparePlan(c,m);PlanRoutes(c,m,multipath,stats);
 }
 } // namespace hep

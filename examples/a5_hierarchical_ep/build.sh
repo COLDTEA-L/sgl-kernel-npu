@@ -20,6 +20,8 @@ g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_matrix.cc" -o "${ou
 "${output_dir}/test_matrix"
 g++ -std=c++17 -O2 -Wall -Wextra -Werror "${source_dir}/test_self_copy.cc" -o "${output_dir}/test_self_copy"
 "${output_dir}/test_self_copy"
+python3 "${source_dir}/test_planner_timing.py"
+python3 "${source_dir}/test_matrix_audit.py"
 python3 "${source_dir}/test_matrix_tools.py"
 python3 "${source_dir}/test_tools.py"
 if python3 -c 'import torch' >/dev/null 2>&1; then
@@ -69,7 +71,7 @@ print('CCU_GRAPH_ABI_PASS no_sub_imports=1 no_while_imports=1 no_var_compare_imp
 library = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
 for name in ('hep_create', 'hep_dispatch', 'hep_create_v2', 'hep_dispatch_v2',
              'hep_matrix_prepare', 'hep_matrix_run', 'hep_matrix_run_mode', 'hep_matrix_read',
-             'hep_record_bytes', 'hep_combine', 'hep_synchronize', 'hep_close',
+             'hep_plan_timing', 'hep_record_bytes', 'hep_combine', 'hep_synchronize', 'hep_close',
              'hep_set_direct_only', 'hep_execution_metrics', 'hep_configure', 'hep_execution_metrics_v2', 'hep_execution_metrics_v3', 'hep_mailbox_probe'):
     getattr(library, name)
 print('ABI_CHECK PASS (no NPU execution)')

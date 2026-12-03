@@ -64,6 +64,10 @@ int hep_execution_metrics_v2(void* handle, uint64_t* seventeen_words);
 // selected policy (0=direct, 1=fixed half, 2=dynamic target). Scores are
 // normalized service units, NOT measured microseconds. Same within each node.
 int hep_execution_metrics_v3(void* handle, uint64_t* twenty_three_words);
+// Opt-in after completion: nine raw SYS_CNT words, NOT microseconds.
+// begin/prepared/loaded/solved/endPlan/published/payloadDone/engine/phase.
+// engine: 0 direct/error, 1 reference, 2 compact64, 3 register32.
+int hep_plan_timing(void* handle, uint64_t* nine_words);
 // Diagnostic only: 1..64 local XN/CKE/echo handshakes in one AIV+CCU launch.
 // Requires HEP_DEBUG_WAIT_POLLS and a fresh handle; afterwards only close it
 // on success, or terminate processes on failure. Status uses the State layout:

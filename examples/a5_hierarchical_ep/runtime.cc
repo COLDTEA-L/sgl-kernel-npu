@@ -457,7 +457,10 @@ struct Runtime {
         l.tasks=take(c.capacity*4ULL);l.heads=take(c.capacity*4ULL);
         l.tails=take(c.capacity*4ULL);l.next=take(c.capacity*4ULL);
         l.waitTrace=take(sizeof(hep::WaitTrace));
-        l.fastTopology=take(sizeof(hep::FastTopology));l.bytes=total;
+        l.fastTopology=take(sizeof(hep::FastTopology));
+        l.planTiming=take(sizeof(hep::PlanTiming));l.bytes=total;
+        const char* profile=std::getenv("HEP_PROFILE_PLAN");
+        device.profilePlan=profile && std::strcmp(profile,"1")==0;
         void* allocation=nullptr;
         aclrtMallocAttrValue module{}; module.moduleId=3;
         aclrtMallocAttribute attr{ACL_RT_MEM_ATTR_MODULE_ID,module};
@@ -587,9 +590,13 @@ struct Runtime {
         auto compact=hep::BuildFastTopology(c,global.data(),nodes.data(),plannerCapacities.data());
         const char* reference=std::getenv("HEP_REFERENCE_PLANNER");
         if(reference && std::strcmp(reference,"1")==0) compact.enabled=0;
+        const char* wide=std::getenv("HEP_COMPACT64_PLANNER");
+        if(wide && std::strcmp(wide,"1")==0) compact.narrow=0;
         Upload(device.layout.fastTopology,&compact,sizeof(compact));
-        std::printf("HEP_PLANNER_PROFILE rank=%u compact_l1=%u node_ranks=%u ub_bytes=%zu solver=sorted_waterfill reference_requested=%u\n",
-            c.rank,compact.enabled,compact.count,sizeof(hep::FastWork),unsigned(reference && std::strcmp(reference,"1")==0));
+        std::printf("HEP_PLANNER_PROFILE rank=%u compact_l1=%u node_ranks=%u ub_bytes=%zu solver=%s reference_requested=%u profile_ticks=%u\n",
+            c.rank,compact.enabled,compact.count,sizeof(hep::FastWork),
+            !compact.enabled?"reference":compact.narrow?"register_waterfill32":"sorted_waterfill64",
+            unsigned(reference && std::strcmp(reference,"1")==0),device.profilePlan);
         std::vector<ChannelHandle> channels(descriptions.size());
         std::printf("HEP_CHANNEL_ACQUIRE rank=%u channels=%zu\n",c.rank,channels.size());
         std::fflush(stdout);
@@ -990,6 +997,18 @@ extern "C" int hep_execution_metrics_v3(void* handle,uint64_t* output) {
     r.Sync(r.routeStream);
     CHECK(aclrtMemcpy(output,sizeof(hep::Metrics),r.Pointer(r.device.layout.metrics),
         sizeof(hep::Metrics),ACL_MEMCPY_DEVICE_TO_HOST));
+    API_END
+}
+
+extern "C" int hep_plan_timing(void* handle,uint64_t* output) {
+    API_BEGIN
+    Require(handle&&output,"null plan-timing argument");
+    auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);
+    Require(r.device.profilePlan,"plan timing requires HEP_PROFILE_PLAN=1 before create");
+    if(r.callerStream) r.Sync(r.callerStream);
+    r.Sync(r.routeStream);
+    CHECK(aclrtMemcpy(output,sizeof(hep::PlanTiming),r.Pointer(r.device.layout.planTiming),
+        sizeof(hep::PlanTiming),ACL_MEMCPY_DEVICE_TO_HOST));
     API_END
 }
 

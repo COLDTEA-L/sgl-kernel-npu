@@ -56,6 +56,7 @@ class HierarchicalEP:
         self.lib.hep_execution_metrics.argtypes = [p, p]
         self.lib.hep_execution_metrics_v2.argtypes = [p, p]
         self.lib.hep_execution_metrics_v3.argtypes = [p, p]
+        self.lib.hep_plan_timing.argtypes = [p, p]
         self.lib.hep_configure.argtypes = [p, u, u, u]
         dies = normalize_dies(dies, self.world)
         if any(len(v) != self.world for v in (groups, nodes, dies)):
@@ -204,6 +205,11 @@ class HierarchicalEP:
         names = ("peer", "direct_bytes", "alternate_bytes", "path", "kind", "helper")
         return [dict(zip(names, rows[6*p:6*p+6])) for p in range(self.world)
                 if rows[6*p+1] or rows[6*p+2]]
+
+    def plan_timing(self):
+        data = (C.c_uint64*9)()
+        self._check(self.lib.hep_plan_timing(self.handle, data))
+        return list(data)
 
     def execution_metrics(self):
         data = (C.c_uint64*23)()

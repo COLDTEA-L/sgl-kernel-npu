@@ -18,21 +18,23 @@ int main(){
   for(uint32_t s=0;s<world;++s) for(uint32_t d=0;d<world;++d)
    r.matrix[s*hep::CountPitch(r.c)+d]=s/8==d/8?matrices[step][(s%8)*8+d%8]:1;
   auto compact=hep::BuildFastTopology(r.c,r.paths.data(),r.nodes.data(),r.capacities.data()),reference=compact;reference.enabled=0;
+  auto wide=compact;wide.narrow=0;
   hep::FastWork work{};hep::PlanStats stats{};
-  std::array<double,3> times{};std::array<uint64_t,3> after{},alternate{};
-  for(unsigned mode=0;mode<3;++mode){
+  std::array<double,4> times{};std::array<uint64_t,4> after{},alternate{};
+  for(unsigned mode=0;mode<4;++mode){
    std::array<double,7> batches{};
    for(unsigned batch=0;batch<7;++batch){
     const auto start=std::chrono::steady_clock::now();
     for(unsigned it=0;it<1000;++it){
      r.state.relayBytes=r.state.relayFlows=0;
-     hep::PlanConfigured(r.c,r.mem(),mode!=0,mode==1?&reference:&compact,&work,&stats);sink=sink+stats.after;
+     hep::PlanConfigured(r.c,r.mem(),mode!=0,mode==1?&reference:mode==3?&wide:&compact,&work,&stats);sink=sink+stats.after;
     }
     batches[batch]=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count()/1000;
    }
    std::sort(batches.begin(),batches.end());times[mode]=batches[3];after[mode]=stats.after;alternate[mode]=r.state.relayBytes;
   }
-  std::printf("CPU_PLANNER world=%u step=%u stride=%lu A_us=%.3f ref_B_us=%.3f compact_B_us=%.3f ref_inc=%.3f compact_inc=%.3f after_ref=%lu after_compact=%lu own_alt_ref=%lu own_alt_compact=%lu\n",world,step?40:0,stride,times[0],times[1],times[2],times[1]-times[0],times[2]-times[0],after[1],after[2],alternate[1],alternate[2]);
+  Check(after[2]==after[3] && alternate[2]==alternate[3],"register32 vs compact64 benchmark plan");
+  std::printf("CPU_PLANNER world=%u step=%u stride=%lu A_us=%.3f ref_B_us=%.3f compact_B_us=%.3f ref_inc=%.3f compact_inc=%.3f after_ref=%lu after_compact=%lu own_alt_ref=%lu own_alt_compact=%lu compact64_B_us=%.3f compact64_inc=%.3f\n",world,step?40:0,stride,times[0],times[1],times[2],times[1]-times[0],times[2]-times[0],after[1],after[2],alternate[1],alternate[2],times[3],times[3]-times[0]);
  }
  std::printf("CPU_ONLY no_AIV_timing checksum=%lu\n",uint64_t(sink));
 }

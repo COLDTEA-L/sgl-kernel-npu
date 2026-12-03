@@ -9,6 +9,7 @@ import argparse
 import ctypes as C
 import hashlib
 import json
+import math
 import os
 import time
 from pathlib import Path
@@ -18,6 +19,7 @@ import torch_npu
 from hierarchical_ep import HierarchicalEP
 from topology_config import add_die_arguments, resolve_dies
 from planner_checks import check_node_plans
+from planner_timing import FIELDS as TIMING_FIELDS, summarize_timing, validate_sample
 from traffic_matrix import (load_matrix_steps, step_stats, record_layout,
                             build_payload, expected_receive, summarize_runs)
 
@@ -38,7 +40,11 @@ def main():
     p.add_argument('--manifest')
     p.add_argument('--enable-l1', action='store_true')
     p.add_argument('--planner-ablation', action='store_true', help='A/B/C/C/B/A: direct, plan-only, multipath; same transport and input')
-    p.add_argument('--reference-planner', action='store_true', help='disable compact UB L1 solver; retain generic reference planner for same-build comparisons')
+    solver = p.add_mutually_exclusive_group()
+    solver.add_argument('--reference-planner', action='store_true', help='disable compact UB L1 solver; retain generic reference planner for same-build comparisons')
+    solver.add_argument('--compact64-planner', action='store_true', help='previous compact UB insertion-sort solver, for same-build comparison')
+    p.add_argument('--profile-planner', action='store_true', help='diagnostic SYS_CNT boundaries with barriers/readback; NOT performance acceptance')
+    p.add_argument('--timer-hz', type=float, help='optional verified SYS_CNT frequency; omit to retain raw ticks')
     p.add_argument('--register-only', action='store_true', help='create and register all three production profiles, then close; no payload execution or performance result')
     p.add_argument('--background-bytes', type=int, default=0)
     p.add_argument('--warmup', type=int, default=10)
@@ -48,6 +54,8 @@ def main():
     args = p.parse_args()
     if min(args.iterations, args.group_size, args.ranks_per_node, args.max_paths) <= 0 or min(args.warmup, args.background_bytes) < 0:
         p.error('positive dimensions/iterations and nonnegative warmup/background required')
+    if args.timer_hz is not None and (not args.profile_planner or not math.isfinite(args.timer_hz) or args.timer_hz <= 0):
+        p.error('--timer-hz requires --profile-planner and a positive verified frequency')
     if args.background_bytes >= 1 << 63:
         p.error('background budget must fit signed int64')
     try:
@@ -76,6 +84,8 @@ def main():
     # tokens=1 is a setup placeholder, never a traffic count. Raw record width
     # fits this BF16 arena; Matrix mode overrides the production wire stride.
     os.environ['HEP_REFERENCE_PLANNER']='1' if args.reference_planner else '0'
+    os.environ['HEP_COMPACT64_PLANNER']='1' if args.compact64_planner else '0'
+    os.environ['HEP_PROFILE_PLAN']='1' if args.profile_planner else '0'
     ep = HierarchicalEP(1, one//2, 1,
         [r//args.group_size for r in range(world)], [r//args.ranks_per_node for r in range(world)],
         dies=dies, capacity=capacity, max_paths=args.max_paths, enable_l1=args.enable_l1,
@@ -126,7 +136,7 @@ def main():
             ep._check(ep.lib.hep_matrix_run_mode(ep.handle, stream, modes[policy]))
             sequence += 2
             verify()  # mandatory preflight, even warmup=0
-            samples = []
+            samples, timing_samples = [], []
             dist.barrier()
             for it in range(args.warmup+args.iterations):
                 started = time.perf_counter_ns()
@@ -141,6 +151,13 @@ def main():
                     ms = C.c_float()
                     check(acl.aclrtEventElapsedTime(C.byref(ms), events[0], events[1]))
                     samples.append([ms.value*1000, wall])
+                    if args.profile_planner:
+                        timing = validate_sample(ep.plan_timing())
+                        assert timing[8]==1, ('expected Matrix DispatchExpand timing', timing)
+                        if policy=='direct': assert timing[7]==0, timing
+                        elif args.reference_planner: assert timing[7]==1, timing
+                        elif args.compact64_planner: assert timing[7] in (1, 2), timing
+                        timing_samples.append(timing)
             state = verify()
             metrics, plan = ep.execution_metrics(), ep.debug_plan()
             assert metrics['count_rounds']==metrics['metadata_rounds']==metrics['payload_rounds']==1, metrics
@@ -158,7 +175,10 @@ def main():
                 if round_id==1: candidate_signature=signature
                 else: assert signature==candidate_signature, 'B/C candidate changed on identical counts/topology/budget'
             runs.append(dict(step=step, round=round_id, policy=policy, samples=samples, stats=st,
-                metrics=metrics, plan=plan, state=state, validation='full_bytes_pass',
+                metrics=metrics, plan=plan, state=state,
+                plan_timing_samples=timing_samples,
+                plan_timing_summary=summarize_timing(timing_samples,args.timer_hz) if timing_samples else None,
+                validation='full_bytes_pass',
                 metrics_scope='planner_candidate', plan_scope='published_commands',
                 planned_alternate_bytes=sum(metrics['relay_bytes']),
                 payload_policy='direct' if policy=='plan_only' else policy,
@@ -177,7 +197,8 @@ def main():
         target = Path(args.output); target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(dict(config=vars(args), source_sha256=digest, layout=layout,
             capacity=capacity, runs=aggregate, comparisons=comparisons, rank_runs=gathered,
-            status='MEASURED', scope='count exchange + planner + raw payload; not full MoE'), indent=2)+'\n')
+            status='DIAGNOSTIC' if args.profile_planner else 'MEASURED',
+            plan_timing_fields=TIMING_FIELDS if args.profile_planner else None, scope='count exchange + planner + raw payload; not full MoE'), indent=2)+'\n')
         print('HEP_MATRIX_BENCH_DONE', json.dumps(dict(output=str(target), comparisons=comparisons)), flush=True)
     dist.barrier();dist.destroy_process_group()
 

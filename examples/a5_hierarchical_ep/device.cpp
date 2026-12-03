@@ -6,6 +6,13 @@
 #include "device.h"
 #include "parallel.h"
 #include "self_copy_plan.h"
+__aicore__ inline uint64_t HepPlanClock() {
+    // Diagnostic boundaries drain pending pipes; reported intervals include
+    // boundary overhead. Never convert to us without verified SYS_CNT Hz.
+    pipe_barrier(PIPE_ALL);
+    return static_cast<uint64_t>(AscendC::GetSystemCycle());
+}
+#define HEP_PLAN_CLOCK() HepPlanClock()
 #include "fast_plan.h"
 
 __aicore__ inline hep::Memory GetMemory(hep::Device d) {
@@ -139,6 +146,9 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
         }
     }
     const bool planning=hep::NeedsMultipath(m.state->phase);
+    hep::PlanTiming planTiming{};
+    auto* trace=planning&&d.profilePlan?&planTiming:nullptr;
+    if(trace) trace->phase=m.state->phase;
     const auto beforeBytes=m.state->relayBytes,beforeFlows=m.state->relayFlows;
     // Reserved per-core UB slice, used only by scalar planner on core 0.
     // Pack/merge currently use GM and no UB; keep this range reserved if those
@@ -150,7 +160,7 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
     auto* plannerWork=reinterpret_cast<__ubuf__ hep::FastWork*>(plannerUb.GetPhyAddr());
     hep::PlanConfigured(c,m,planning&&!d.directOnly,
         reinterpret_cast<__gm__ const hep::FastTopology*>(d.arena+d.layout.fastTopology),
-        plannerWork,planning?&Metrics(d)->plan:nullptr);
+        plannerWork,planning?&Metrics(d)->plan:nullptr,trace);
     if(planning) {
         Metrics(d)->planCalls=d.directOnly?0:1;Metrics(d)->planPhase=m.state->phase;
     }
@@ -184,7 +194,12 @@ __aicore__ inline bool Exchange(hep::Device d,uint64_t& epoch,uint64_t dispatchE
     // This is its ONLY gate; FullCounts/ControlOnly have one earlier gate too.
     WriteSlot(d.xn[hep::CommandMode],hep::PayloadOnly);
     Signal(d,++epoch);
+    if(trace) trace->published=HepPlanClock();
     if(!Await(d,epoch)) return false;
+    if(trace) {
+        trace->payloadDone=HepPlanClock();
+        hep::Store(reinterpret_cast<__gm__ hep::PlanTiming*>(d.arena+d.layout.planTiming),planTiming);
+    }
     const auto error=*reinterpret_cast<volatile __gm__ uint64_t*>(d.xn[hep::ErrorStatus]);
     m.state->error=hep::Max(m.state->error,error);
     ++Metrics(d)->payloadRounds;
