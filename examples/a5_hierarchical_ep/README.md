@@ -1,5 +1,7 @@
 # A5 分层多路径 EP：融合 Dispatch / Combine
 
+面向首次阅读者的完整设计说明见 [AIV + CCU 多路径 MoE 算子设计讲解](DESIGN_GUIDE.md)：包含当前单机/多机接入、Host 下发、planner 位置、AIV/CCU 握手，以及历史 `%6` 选槽思路与现行 primary 规则的区别。本文下方保留分层核心和历史验证说明；最新原生布局接入范围以设计讲解及 [CCU_NATIVE_TRANSPORT.md](CCU_NATIVE_TRANSPORT.md) 为准。
+
 本分支 `feature/aiv-payload-pipeline` 新增 AIV 批量搬运与向量归并流水，验证入口见 [PAYLOAD_PIPELINE_VALIDATION.md](PAYLOAD_PIPELINE_VALIDATION.md)。默认构建 vector，`HEP_PAYLOAD_IMPL=scalar` 保留同分支对照；CCU 多路径和 IO die 转发不变。当前仅编译/CPU 验证，上卡正确性和收益待测。
 
 本目录提供两个独立算子入口 `dispatch`、`combine`。每个入口调用 **1 个融合 AIV kernel + 1 个聚合 CCU kernel**；Host 不再逐 peer 提交，不再在运行阶段调用 HCCL AllGather。Dispatch 的 CCU 执行两轮计数交换和两轮 payload 传输；Combine 默认复用 Dispatch 计数，只保留一轮紧凑控制交换和两轮 payload 传输。HCCL 仍用于初始化 communicator、目录和固定地址交换。
