@@ -65,6 +65,7 @@ class HierarchicalEP:
         self.lib.hep_configure.argtypes = [p, u, u, u]
         self.lib.hep_set_local_tokens.argtypes = [p, u]
         self.lib.hep_prepare_iteration.argtypes = [p, u, u]
+        self.lib.hep_execution_schedule.argtypes = [p, p]
         dies = normalize_dies(dies, self.world)
         if any(len(v) != self.world for v in (groups, nodes, dies)):
             raise ValueError("topology arrays must have WORLD_SIZE entries")
@@ -86,6 +87,10 @@ class HierarchicalEP:
         self._check(self.lib.hep_set_direct_only(self.handle, int(direct_only)))
         self._check(self.lib.hep_configure(self.handle, dispatch_aiv, combine_aiv, int(reuse_counts)))
         self._check(self.lib.hep_set_local_tokens(self.handle, self.tokens))
+        data = (C.c_uint64*5)()
+        self._check(self.lib.hep_execution_schedule(self.handle, data))
+        self.schedule = dict(zip(('single_group','dispatch_stages','combine_stages','dispatch_epochs','combine_epochs'),data))
+        self.pair_epochs = self.schedule['dispatch_epochs']+self.schedule['combine_epochs']
 
     def prepare_iteration(self, tokens, *, direct_only=False):
         """Reuse a registered context after Combine; never between Dispatch/Combine.

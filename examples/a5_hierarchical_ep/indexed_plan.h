@@ -71,15 +71,20 @@ HEP_FN void ClearBins(Config c,IndexedPlan p,uint32_t core) {
     p.errors[core*64]=0;
     for(uint32_t peer=0;peer<c.world;++peer) p.bins[uint64_t(core)*MetaPitch(c)+peer]=0;
 }
-HEP_FN bool PrimaryFor(Config c,Memory m,HEP_GM const int32_t* ranks,uint32_t t,uint32_t k,uint32_t* primary) {
+HEP_FN bool PrimaryFor(Config c,Memory m,HEP_GM const int32_t* ranks,uint32_t t,uint32_t k,uint32_t* primary,bool singleGroup=false) {
     const auto rank=uint32_t(ranks[uint64_t(t)*c.topk+k]);
+    if(singleGroup) {
+        for(uint32_t before=0;before<k;++before)
+            if(ranks[uint64_t(t)*c.topk+before]==int32_t(rank)) return false;
+        *primary=rank;return true;
+    }
     for(uint32_t before=0;before<k;++before)
         if(m.groups[ranks[uint64_t(t)*c.topk+before]]==m.groups[rank]) return false;
     *primary=m.groups[rank]==m.groups[c.rank]?c.rank:rank;
     return true;
 }
 HEP_FN void CountPrimary(Config c,Memory m,IndexedPlan p,HEP_GM const int32_t* ranks,
-    HEP_GM const int32_t* experts,HEP_GM const float* weights,bool scales,uint32_t core,uint32_t cores) {
+    HEP_GM const int32_t* experts,HEP_GM const float* weights,bool scales,uint32_t core,uint32_t cores,bool singleGroup=false) {
     ClearBins(c,p,core);
     if(c.topk>MetaTopK) {MetaError(p,core,BadRoute);return;}
     if(c.tokens&&ScaleBytes(c)&&!scales) {MetaError(p,core,BadRoute);return;}
@@ -93,7 +98,7 @@ HEP_FN void CountPrimary(Config c,Memory m,IndexedPlan p,HEP_GM const int32_t* r
         }
         for(uint32_t k=0;k<c.topk;++k) {
             uint32_t peer=0;
-            if(PrimaryFor(c,m,ranks,t,k,&peer)) ++p.bins[uint64_t(core)*MetaPitch(c)+peer];
+            if(PrimaryFor(c,m,ranks,t,k,&peer,singleGroup)) ++p.bins[uint64_t(core)*MetaPitch(c)+peer];
         }
     }
 }
@@ -117,18 +122,18 @@ HEP_FN void PrefixMeta(Config c,Memory m,IndexedPlan p,uint32_t cores,uint32_t s
     else m.state->packed=total;
 }
 HEP_FN void EmitPrimary(Config c,Memory m,Work w,IndexedPlan p,HEP_GM const int32_t* ranks,
-    HEP_GM const int32_t* experts,HEP_GM const float* weights,uint32_t core,uint32_t cores) {
+    HEP_GM const int32_t* experts,HEP_GM const float* weights,uint32_t core,uint32_t cores,bool singleGroup=false) {
     if(m.state->error) return;
     for(uint32_t t=RowBegin(c.tokens,core,cores);t<RowBegin(c.tokens,core+1,cores);++t) {
         uint32_t rows[MetaTopK],n=0;
         // Sort <=16 row IDs locally; avoid a GM read-after-write chain.
         for(uint32_t k0=0;k0<c.topk;++k0) {
             uint32_t peer=0;
-            if(!PrimaryFor(c,m,ranks,t,k0,&peer)) continue;
+            if(!PrimaryFor(c,m,ranks,t,k0,&peer,singleGroup)) continue;
             const uint32_t out=uint32_t(p.bins[uint64_t(core)*MetaPitch(c)+peer]++);
             MetaPut(w.task+out,t);InsertRow(rows,n,out);
             auto* row=m.send+uint64_t(out)*Stride(c);
-            MetaPut(Head(row),Header{c.rank,t,peer,0});
+            MetaPut(Head(row),Header{c.rank,t,singleGroup?c.rank:peer,0});
             for(uint32_t k=0;k<c.topk;++k) {
                 const auto i=uint64_t(t)*c.topk+k;
                 MetaPut(Routes(row)+k,Route{ranks[i],experts[i],weights[i]});

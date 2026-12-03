@@ -263,7 +263,7 @@ def main():
         metrics, status, alternate = None, None, [0, 0]
         if ep:
             status, metrics = ep.synchronize(), ep.execution_metrics()
-            if status["sequence"] != (1+args.warmup+args.iterations)*7:
+            if status["sequence"] != (1+args.warmup+args.iterations)*ep.pair_epochs:
                 raise RuntimeError("HEP sequence did not cover every dispatch/combine pair")
             if metrics["plan_calls"] != int(args.backend == "hep-multipath"):
                 raise RuntimeError("HEP planner mode does not match benchmark backend")

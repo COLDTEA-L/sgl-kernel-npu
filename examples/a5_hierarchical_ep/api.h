@@ -63,6 +63,9 @@ int hep_prepare_iteration(void* handle, uint32_t actual_tokens, uint32_t direct_
 // Collective, before first Dispatch. Every rank supplies the same options.
 // Supported AIV tiers: 1,2,4,8,16. Default: 1/1 and reuse_counts=1.
 int hep_configure(void* handle, uint32_t dispatch_aiv, uint32_t combine_aiv, uint32_t reuse_counts);
+// HOST output: single_group, dispatch_stages, combine_stages, dispatch_epochs,
+// combine_epochs. Query after configure; independent of runtime routing policy.
+int hep_execution_schedule(void* handle, uint64_t* five_words);
 // First 12 words as above, then count_rounds, control_rounds, cached_phases,
 // metadata_sent_bytes (excluding self/control notifications), aiv_blocks.
 int hep_execution_metrics_v2(void* handle, uint64_t* seventeen_words);

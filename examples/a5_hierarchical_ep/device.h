@@ -1,6 +1,7 @@
 #pragma once
 #include "core.h"
 #include "indexed_plan.h"
+#include "execution_schedule.h"
 namespace hep {
 // Each core owns a 256-byte record, avoiding shared scalar-cache lines.
 constexpr uint32_t StageTimingCores = 16, StageTimingSlots = 32;
@@ -21,6 +22,7 @@ struct Device {
     uint32_t profilePlan = 0;
     uint32_t profileStages = 0;
     uint32_t indexedMetadata = 1;
+    uint32_t singleGroup = 0;
     uint32_t localTokens = 0; // actual local input; config.tokens remains the common index bound
 };
 struct WaitTrace {
@@ -40,3 +42,5 @@ extern "C" void hep_mailbox_probe_launch(void*, hep::Device, uint32_t);
 
 // Host-side identity of the loaded device library (no NPU execution).
 extern "C" uint32_t hep_payload_implementation();
+// Bump when host/device by-value kernel arguments change.
+extern "C" uint32_t hep_device_protocol_version();

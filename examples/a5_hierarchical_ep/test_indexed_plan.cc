@@ -4,6 +4,7 @@
 #include "test_core.cc"
 #undef main
 #include "indexed_plan.h"
+#include "execution_schedule.h"
 #include <array>
 #include <map>
 #include <cstring>
@@ -15,11 +16,11 @@ struct Scratch {
     explicit Scratch(uint32_t n):task(n),head(n),tail(n),next(n) {}
     hep::Work base() {return {task.data(),head.data(),tail.data(),next.data(),0};}
     hep::Work work() {return active.task?active:base();}
-    void dispatch(hep::Config c,hep::Memory m,const int32_t* ranks,const int32_t* experts,const float* weights,bool scales,uint32_t cores) {
+    void dispatch(hep::Config c,hep::Memory m,const int32_t* ranks,const int32_t* experts,const float* weights,bool scales,uint32_t cores,bool single=false) {
         indexed.resize(hep::IndexedLayout(c).bytes);plan=hep::IndexedMemory(c,reinterpret_cast<uint64_t>(indexed.data()));active=base();
-        for(uint32_t k=cores;k-->0;) hep::CountPrimary(c,m,plan,ranks,experts,weights,scales,k,cores);
-        hep::PrefixMeta(c,m,plan,cores,hep::DispatchPrimary);plan.sizes[2]=m.state->packed;
-        for(uint32_t k=cores;k-->0;) hep::EmitPrimary(c,m,base(),plan,ranks,experts,weights,k,cores);
+        for(uint32_t k=cores;k-->0;) hep::CountPrimary(c,m,plan,ranks,experts,weights,scales,k,cores,single);
+        hep::PrefixMeta(c,m,plan,cores,single?hep::DispatchExpand:hep::DispatchPrimary);plan.sizes[2]=m.state->packed;
+        for(uint32_t k=cores;k-->0;) hep::EmitPrimary(c,m,base(),plan,ranks,experts,weights,k,cores,single);
     }
     void fanout(hep::Config c,hep::Memory m,uint32_t cores) {
         active=base();plan.sizes[0]=m.state->received;
@@ -80,12 +81,13 @@ void CachedExchange(std::vector<Rank>& ranks,const std::vector<std::vector<uint6
         std::copy(input,input+bytes,output);
     }
 }
-void ParallelCase(uint32_t world,uint32_t group,uint32_t width,uint32_t dtype,uint32_t cores,bool weighted,bool signedWeights=false,uint32_t ragged=0,uint32_t tokenCount=3) {
+void ParallelCase(uint32_t world,uint32_t group,uint32_t width,uint32_t dtype,uint32_t cores,bool weighted,bool signedWeights=false,uint32_t ragged=0,uint32_t tokenCount=3,bool single=false) {
     std::vector<Rank> ref,actual;std::vector<Scratch> scratch;
     for(uint32_t r=0;r<world;++r) {
         ref.emplace_back(r,world,group,0,width,dtype,hep::Bf16,tokenCount);
         actual.emplace_back(r,world,group,0,width,dtype,hep::Bf16,tokenCount);
         scratch.emplace_back(actual.back().c.capacity);
+        if(single) Check(hep::SingleGroupEligible(world,actual.back().groups.data(),actual.back().nodes.data(),true),"single-group test topology");
     }
     std::vector<std::vector<uint8_t>> source(world),scales(world),outRef(world),outActual(world),
         scaleRef(world),scaleActual(world),expert(world),finalRef(world),finalActual(world);
@@ -104,15 +106,18 @@ void ParallelCase(uint32_t world,uint32_t group,uint32_t width,uint32_t dtype,ui
             for(uint32_t i=0;i<source[id].size();++i) source[id][i]=uint8_t(i+id*31+epoch);
             for(uint32_t i=0;i<scales[id].size();++i) scales[id][i]=uint8_t(i*3+id+epoch);
             hep::PackDispatch(c,r.mem(),source[id].data(),r.routes.data(),r.experts.data(),r.weights.data(),scales[id].data());
-            scratch[id].dispatch(c,a.mem(),a.routes.data(),a.experts.data(),a.weights.data(),!scales[id].empty(),cores);
+            scratch[id].dispatch(c,a.mem(),a.routes.data(),a.experts.data(),a.weights.data(),!scales[id].empty(),cores,single);
             for(uint32_t core=cores;core-->0;) hep::CopyDispatch(c,a.mem(),scratch[id].work(),source[id].data(),scales[id].data(),core,cores);
-            hep::EndPack(c,r.mem(),nullptr);hep::EndPack(c,a.mem(),nullptr);Packed(r,a);
+            hep::EndPack(c,r.mem(),nullptr);hep::EndPack(c,a.mem(),nullptr);if(!single) Packed(r,a);
         }
-        Exchange(ref,multipath);Exchange(actual,multipath);
+        Exchange(ref,multipath);if(!single) Exchange(actual,multipath);
         for(uint32_t id=0;id<world;++id) {
             auto& a=actual[id];auto& r=ref[id];first[id]=a.matrix;
-            hep::PackExpand(r.c,r.mem());scratch[id].fanout(a.c,a.mem(),cores);
-            for(uint32_t core=0;core<cores;++core) hep::CopyFanout(a.c,a.mem(),scratch[id].work(),core,cores);
+            hep::PackExpand(r.c,r.mem());
+            if(!single) {
+                scratch[id].fanout(a.c,a.mem(),cores);
+                for(uint32_t core=0;core<cores;++core) hep::CopyFanout(a.c,a.mem(),scratch[id].work(),core,cores);
+            }
             hep::EndPack(r.c,r.mem(),nullptr);hep::EndPack(a.c,a.mem(),nullptr);Packed(r,a);
         }
         Exchange(ref,multipath);Exchange(actual,multipath);
@@ -151,20 +156,63 @@ void ParallelCase(uint32_t world,uint32_t group,uint32_t width,uint32_t dtype,ui
                 const auto x=r.choices[a.c.rank*world+peer],y=a.choices[a.c.rank*world+peer];
                 Check(x.directBytes==y.directBytes&&x.relayBytes==y.relayBytes&&x.path==y.path,"stale budget in cached plan");
             }
-            hep::PackReturn(r.c,r.mem());scratch[id].reverse(a.c,a.mem(),true,first[id].data(),cores);
-            for(uint32_t core=cores;core-->0;) hep::ReduceWire(a.c,a.mem(),scratch[id].work(),nullptr,false,true,core,cores);
-            hep::EndPack(r.c,r.mem(),nullptr);hep::EndPack(a.c,a.mem(),nullptr);Packed(r,a);
+            hep::PackReturn(r.c,r.mem());hep::EndPack(r.c,r.mem(),nullptr);
+            if(!single) {
+                scratch[id].reverse(a.c,a.mem(),true,first[id].data(),cores);
+                for(uint32_t core=cores;core-->0;) hep::ReduceWire(a.c,a.mem(),scratch[id].work(),nullptr,false,true,core,cores);
+                hep::EndPack(a.c,a.mem(),nullptr);Packed(r,a);
+            }
         }
-        Exchange(ref,multipath);CachedExchange(actual,first,multipath);
+        Exchange(ref,multipath);if(!single) CachedExchange(actual,first,multipath);
         for(uint32_t id=0;id<world;++id) {
             auto& a=actual[id];auto& r=ref[id];auto c=a.c;if(ragged) c.tokens=ragged==2?0:(id+epoch)%4;
             finalRef[id].resize(c.tokens*c.width*2);finalActual[id].resize(finalRef[id].size());
             hep::Finish(c,r.mem(),finalRef[id].data());scratch[id].final();
+            if(single) Check(a.state.received==scratch[id].plan.sizes[2],"single reverse received row count");
             for(uint32_t core=0;core<cores;++core) hep::ReduceFinal(c,a.mem(),scratch[id].work(),finalActual[id].data(),core,cores);
             Check(finalRef[id]==finalActual[id],"parallel combine differs from scalar reference");
         }
     }
-    std::printf("INDEXED_CASE_PASS world=%u group=%u width=%u dtype=%u cores=%u weighted=%u\n",world,group,width,dtype,cores,weighted);
+    std::printf("INDEXED_CASE_PASS world=%u group=%u width=%u dtype=%u cores=%u weighted=%u single=%u\n",world,group,width,dtype,cores,weighted,single);
+}
+void SingleGroupCases() {
+    {
+        std::vector<uint32_t> groups(8,7),nodes(8,4);
+        Check(hep::SingleGroupEligible(8,groups.data(),nodes.data(),true),"nonzero topology labels");
+        nodes[7]=5;Check(!hep::SingleGroupEligible(8,groups.data(),nodes.data(),true),"same group cannot span nodes");
+        Rank small(0,8,8,1,65,hep::Fp8E4m3,hep::Bf16);Scratch scratch(1);
+        std::fill(small.routes.begin(),small.routes.end(),0);
+        scratch.dispatch(small.c,small.mem(),small.routes.data(),small.experts.data(),small.weights.data(),true,4,true);
+        Check(small.state.error==hep::Capacity,"single dispatch capacity must fail before emit");
+        small.state.error=0;small.routes[0]=-1;
+        scratch.dispatch(small.c,small.mem(),small.routes.data(),small.experts.data(),small.weights.data(),true,4,true);
+        Check(small.state.error==hep::BadRoute,"single dispatch invalid rank");
+    }
+    for(uint32_t world:{2U,4U,8U,16U,32U,64U,128U}) {
+        std::vector<uint32_t> groups(world),nodes(world);
+        for(uint32_t i=0;i<world;++i) groups[i]=nodes[i]=i/8;
+        Check(hep::SingleGroupEligible(world,groups.data(),nodes.data(),true)==(world<=8),"multi-node must keep two stages");
+        if(world>=8) {
+            groups[world-1]=1;
+            Check(!hep::SingleGroupEligible(world,groups.data(),nodes.data(),true),"partitioned group must keep two stages");
+        }
+        Check(!hep::SingleGroupEligible(world,groups.data(),nodes.data(),false),"legacy metadata fallback");
+    }
+    for(bool single:{false,true}) for(bool reuse:{false,true}) {
+        uint32_t gates=0;
+        for(uint32_t phase=0;phase<hep::PayloadStages(single);++phase)
+            gates+=hep::TransportCommand(reuse,phase)==hep::PayloadOnly?1:2;
+        Check(gates==hep::CombineEpochs(single,reuse),"registered combine gate contract");
+        Check(2*hep::PayloadStages(single)==hep::DispatchEpochs(single),"registered dispatch gate contract");
+    }
+    for(uint32_t cores:{1U,2U,4U,8U,16U}) for(uint32_t dtype:{hep::Bf16,hep::Fp8E4m3}) {
+        ParallelCase(8,8,65,dtype,cores,false,true,1,3,true);
+        ParallelCase(8,8,5120,dtype,cores,false,true,0,3,true);
+        ParallelCase(8,8,33,dtype,cores,true,false,2,3,true);
+    }
+    ParallelCase(2,2,129,hep::Bf16,4,false,true,0,17,true);
+    ParallelCase(8,8,65,hep::Fp8E4m3,16,false,true,0,257,true);
+    std::puts("SINGLE_GROUP_CPU_PASS exact_two_stage_oracle/bytes/scales/signed_weights/zero/reuse/topology/gates (no NPU execution)");
 }
 void CacheErrors() {
     Rank r(0,8,4);auto cache=r.matrix;
@@ -186,6 +234,7 @@ void CacheErrors() {
 int main() {
     try {
         CacheErrors();
+        SingleGroupCases();
         {
             Rank r(0,8,8);Scratch scratch(r.c.capacity);
             std::fill(r.routes.begin(),r.routes.end(),0);r.routes[0]=-1;

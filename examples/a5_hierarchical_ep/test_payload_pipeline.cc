@@ -63,6 +63,9 @@ inline void PipelineReduceFinal(Config c,Memory m,Work w,uint8_t* output,uint32_
 int main() {
     try {
         CacheErrors();
+#ifdef HEP_TEST_INDEXED
+        SingleGroupCases();
+#endif
         for(uint32_t cores:{1U,2U,4U,8U,16U}) for(uint32_t dtype:{hep::Bf16,hep::Fp8E4m3}) {
             ParallelCase(8,8,5120,dtype,cores,true);
             ParallelCase(8,4,65,dtype,cores,false);

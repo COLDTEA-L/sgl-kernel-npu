@@ -72,6 +72,7 @@ def main():
     p.add_argument("--iterations", type=int, default=6)
     p.add_argument("--pattern", choices=("cycle", "spread", "hot", "local", "pair"), default="cycle")
     p.add_argument("--library", help="absolute path to scalar/vector build libhierarchical_ep.so")
+    p.add_argument("--expect-single-group",type=int,choices=(0,1),help="assert the runtime-selected transport schedule")
     p.add_argument("--dispatch-aiv", type=int, choices=(1, 2, 4, 8, 16), default=1)
     p.add_argument("--combine-aiv", type=int, choices=(1, 2, 4, 8, 16), default=1)
     p.add_argument("--mailbox-probe-rounds", type=int, default=0, help="1..64 local handshakes, then exit; no Dispatch")
@@ -124,6 +125,8 @@ def main():
                         enable_l1=args.enable_l1, manifest=args.manifest,
                         dispatch_dtype=dispatch_dtype, combine_dtype=combine_dtype, direct_only=args.direct_only, dispatch_aiv=args.dispatch_aiv,
                         combine_aiv=args.combine_aiv, reuse_counts=not args.no_reuse_counts)
+    if args.expect_single_group is not None and ep.schedule['single_group']!=args.expect_single_group:
+        raise RuntimeError(f'unexpected execution schedule: {ep.schedule}')
     print("HEP_DTYPE_PROFILE", json.dumps(dict(rank=rank, dispatch=args.dispatch_dtype,
           combine=args.combine_dtype, record_bytes=ep.record_bytes())), flush=True)
     if args.mailbox_probe_rounds:
@@ -203,7 +206,8 @@ def main():
         dispatch_metrics = ep.execution_metrics()
         assert dispatch_metrics["plan_calls"] == (0 if args.direct_only else 1)
         assert dispatch_metrics["plan_phase"] == 1
-        assert dispatch_metrics["metadata_rounds"] == dispatch_metrics["payload_rounds"] == 2
+        stages = ep.schedule['dispatch_stages']
+        assert dispatch_metrics["metadata_rounds"] == dispatch_metrics["payload_rounds"] == stages
         assert all(dispatch_metrics["relay_bytes"][i] == 0 for i in (0, 2, 3))
         expected = []
         for payload, scales, sr, se in inventories:
@@ -229,17 +233,17 @@ def main():
         combine_plan = ep.debug_plan()
         assert combine_metrics["plan_calls"] == (0 if args.direct_only else 1)
         assert combine_metrics["plan_phase"] == 2
-        assert dispatch_metrics["count_rounds"] == 2 and dispatch_metrics["control_rounds"] == 0
+        assert dispatch_metrics["count_rounds"] == stages and dispatch_metrics["control_rounds"] == 0
         assert dispatch_metrics["aiv_blocks"] == args.dispatch_aiv
         assert combine_metrics["aiv_blocks"] == args.combine_aiv
-        assert combine_metrics["payload_rounds"] == 2
-        assert combine_metrics["count_rounds"] == (2 if args.no_reuse_counts else 0)
+        assert combine_metrics["payload_rounds"] == stages
+        assert combine_metrics["count_rounds"] == (stages if args.no_reuse_counts else 0)
         assert combine_metrics["control_rounds"] == (0 if args.no_reuse_counts else 1)
-        assert combine_metrics["cached_phases"] == (0 if args.no_reuse_counts else 2)
-        assert combine_metrics["metadata_rounds"] == (2 if args.no_reuse_counts else 1)
+        assert combine_metrics["cached_phases"] == (0 if args.no_reuse_counts else stages)
+        assert combine_metrics["metadata_rounds"] == (stages if args.no_reuse_counts else 1)
         assert all(combine_metrics["relay_bytes"][i] == 0 for i in (0, 1, 3))
-        stride = 8 if args.no_reuse_counts else 7
-        assert dispatch_status["sequence"] == epoch*stride+4 and status["sequence"] == (epoch+1)*stride
+        stride = ep.pair_epochs
+        assert dispatch_status["sequence"] == epoch*stride+ep.schedule['dispatch_epochs'] and status["sequence"] == (epoch+1)*stride
         if args.direct_only:
             assert sum(dispatch_metrics["relay_bytes"]+combine_metrics["relay_bytes"]) == 0
         if args.require_no_l1:

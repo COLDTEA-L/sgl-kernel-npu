@@ -32,6 +32,15 @@ Combine 专用 AIV：
 
 两个 AIV 入口有各自的 pack/归并顺序；共用编译内联函数，以及同一 CCU 字节传输构建函数。初始化注册两个固定握手程序，运行时每个算子只启动其中一个。这种代码/资源复用不会增加算子调用或 Host 下发。
 
+## 可选单机单组阶段收缩
+
+`HEP_SINGLE_GROUP=1` 且所有rank位于同一节点、同一逻辑组、使用indexed映射时，
+Dispatch直接打包到目标rank，Combine一次返回源rank后归并；省掉只到self的首/末阶段。
+CCU多路径、IO-die转发和完整算子边界保留，每方向1 AIV+1 CCU启动，pair epochs由7降为4。
+默认仍为两阶段；多机EP16/32/64/128或多逻辑组自动回退，不把单机优化套到跨机去重上。
+验证及同提交性能对照见 [MOE_NATIVE_REPLAY_VALIDATION.md 第2e步](MOE_NATIVE_REPLAY_VALIDATION.md#2e-单机单组一阶段先回归再与两阶段原生对照)。
+仅完成服务器Docker CPU等价检查及设备编译，尚无该特化的NPU性能证据。
+
 ## AIV / CCU 协议
 
 - 计数行和 CCU metadata 传输按 64B 对齐，padding 清零。初始化时注册 arena，交换每 rank 的 arena 地址与 token；为每 peer 预约 5 个 XN（源地址、接收地址、直连字节数、alternate 字节数、路径索引），另有公共 epoch/done、命令模式、错误状态和 CKE gate。

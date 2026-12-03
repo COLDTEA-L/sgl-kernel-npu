@@ -169,13 +169,13 @@ def main():
         if replay:
             check_dispatch(replay,rank,world,output,ids,count,output_scale,source_hashes)
             check_combine(combined,expected)
-        assert status["sequence"] == (args.warmup+args.iterations+int(replay is not None))*(8 if args.no_reuse_counts else 7)
+        assert status["sequence"] == (args.warmup+args.iterations+int(replay is not None))*ep.pair_epochs
         assert metrics["plan_calls"] == (0 if policy == "direct" else 1)
-        assert metrics["count_rounds"] == (2 if args.no_reuse_counts else 0)
+        assert metrics["count_rounds"] == (ep.schedule['combine_stages'] if args.no_reuse_counts else 0)
         assert metrics["control_rounds"] == (0 if args.no_reuse_counts else 1)
         assert metrics["aiv_blocks"] == args.combine_aiv
         gathered = [None]*world
-        dist.all_gather_object(gathered, dict(samples=rows, metrics=metrics, status=status, combine_plan=ep.debug_plan()))
+        dist.all_gather_object(gathered, dict(samples=rows, metrics=metrics, status=status, schedule=ep.schedule, combine_plan=ep.debug_plan()))
         check_node_plans([g['metrics'] for g in gathered])
         if rank == 0:
             # Use the slowest rank per sample, not a selected fast rank.

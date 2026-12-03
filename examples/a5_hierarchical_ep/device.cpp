@@ -283,7 +283,73 @@ __aicore__ inline void IndexedReverse(hep::Device d,hep::Memory m,hep::Work w,bo
     if(!get_block_idx()) hep::BeginReverse(d.config,m,p,secondary,CountCache(d,secondary?0:1),*CacheEpoch(d),epoch);
     Barrier(d);hep::EmitReverse(d.config,m,w,secondary?p.secondary:p.primary,get_block_idx(),get_block_num());
 }
+__aicore__ inline void StageSkip(hep::Device d,uint32_t op,uint32_t first,uint32_t last) {
+    if(!d.profileStages) return;
+    auto* t=reinterpret_cast<__gm__ hep::StageTiming*>(d.arena+d.layout.stageTiming);
+    const auto stamp=t->value[op][get_block_idx()][first-1];
+    for(uint32_t i=first;i<=last;++i) t->value[op][get_block_idx()][i]=stamp;
+}
+__aicore__ inline void SingleGroupDispatch(hep::Device d,hep::DispatchArgs a,uint64_t epoch) {
+    const auto core=get_block_idx(),cores=get_block_num();
+    Flush(d.arena);auto m=GetMemory(d);auto w=GetWork(d);auto p=GetIndexed(d);
+    StageBegin(d,0);StageMark(d,0,0);StageSkip(d,0,1,6);
+    if(core==0&&m.state->error!=hep::DeviceTimeout) {
+        hep::Store(m.state,hep::State{});hep::Store(Metrics(d),hep::Metrics{});
+        Metrics(d)->aivBlocks=cores;*CacheEpoch(d)=0;
+    }
+    auto local=d.config;local.tokens=d.localTokens;
+    auto* ranks=reinterpret_cast<__gm__ int32_t*>(a.ranks);
+    auto* experts=reinterpret_cast<__gm__ int32_t*>(a.experts);
+    auto* weights=reinterpret_cast<__gm__ float*>(a.weights);
+    hep::CountPrimary(local,m,p,ranks,experts,weights,a.scales!=0,core,cores,true);
+    Barrier(d);
+    if(core==0) {hep::PrefixMeta(local,m,p,cores,hep::DispatchExpand);p.sizes[2]=m.state->packed;}
+    Barrier(d);hep::EmitPrimary(local,m,w,p,ranks,experts,weights,core,cores,true);
+    StageMark(d,0,7);Barrier(d);StageMark(d,0,8);
+    if(m.state->error==hep::DeviceTimeout) return;
+    // Directly pack each distinct destination from the original input. There
+    // is no first-stage self copy or intermediate fanout buffer.
+    HEP_PAYLOAD(CopyDispatch)(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.hidden),
+        reinterpret_cast<__gm__ uint8_t*>(a.scales),core,cores);
+    StageMark(d,0,9);Barrier(d);StageMark(d,0,10);
+    if(core==0) hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
+    StageMark(d,0,11);
+    if(core==0) Exchange(d,epoch,0);
+    Barrier(d);StageMark(d,0,12);
+    if(m.state->error==hep::DeviceTimeout) return;
+    IndexedExperts(d,m,w,a);
+    if(core==0&&!m.state->error) *CacheEpoch(d)=epoch;
+    StageMark(d,0,13);Barrier(d);StageMark(d,0,14);
+    HEP_PAYLOAD(CopyExpertPart)(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.output),hep::DispatchBytes(d.config),0,core,cores);
+    HEP_PAYLOAD(CopyExpertPart)(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.outputScales),hep::ScaleBytes(d.config),hep::DispatchBytes(d.config),core,cores);
+    StageMark(d,0,15);Barrier(d);StageMark(d,0,16);StageEnd(d,0);
+}
+__aicore__ inline void SingleGroupCombine(hep::Device d,hep::CombineArgs a,uint64_t epoch) {
+    const auto core=get_block_idx(),cores=get_block_num();const auto dispatchEpoch=epoch;
+    Flush(d.arena);auto m=GetMemory(d);auto w=GetWork(d);
+    StageBegin(d,1);StageMark(d,1,0);
+    if(core==0) {hep::Store(Metrics(d),hep::Metrics{});Metrics(d)->aivBlocks=cores;}
+    IndexedReverse(d,m,w,false,dispatchEpoch);w=hep::ReverseWork(w,GetIndexed(d).primary);
+    StageMark(d,1,1);Barrier(d);StageMark(d,1,2);
+    if(m.state->error==hep::DeviceTimeout) return;
+    HEP_PAYLOAD(ReduceWire)(d.config,m,w,reinterpret_cast<__gm__ uint8_t*>(a.input),a.weighted!=0,false,core,cores);
+    StageMark(d,1,3);Barrier(d);StageMark(d,1,4);
+    if(core==0) hep::EndPack(d.config,m,reinterpret_cast<__gm__ uint64_t*>(a.background));
+    StageMark(d,1,5);
+    if(core==0) Exchange(d,epoch,dispatchEpoch);
+    Barrier(d);StageMark(d,1,6);StageSkip(d,1,7,12);
+    if(m.state->error==hep::DeviceTimeout) return;
+    if(core==0&&m.state->received!=GetIndexed(d).sizes[2]) m.state->error=hep::BadRecord;
+    w=hep::ReverseWork(w,GetIndexed(d).final);
+    StageMark(d,1,13);Barrier(d);StageMark(d,1,14);
+    auto local=d.config;local.tokens=d.localTokens;
+    // This is the same contributor-ordered sum previously performed at the
+    // source primary, followed by a redundant BF16 self return and copy.
+    HEP_PAYLOAD(ReduceFinal)(local,m,w,reinterpret_cast<__gm__ uint8_t*>(a.output),core,cores);
+    StageMark(d,1,15);Barrier(d);StageMark(d,1,16);StageEnd(d,1);
+}
 [[bisheng::core_ratio(0,1)]] __global__ __aicore__ void DispatchKernel(hep::Device d,hep::DispatchArgs a,uint64_t epoch) {
+    if(d.singleGroup) {SingleGroupDispatch(d,a,epoch);return;}
     const auto core=get_block_idx(),cores=get_block_num();
     Flush(d.arena);auto m=GetMemory(d);auto w=GetWork(d);
     StageBegin(d,0);StageMark(d,0,0);
@@ -332,6 +398,7 @@ __aicore__ inline void IndexedReverse(hep::Device d,hep::Memory m,hep::Work w,bo
     StageMark(d,0,15);Barrier(d);StageMark(d,0,16);StageEnd(d,0);
 }
 [[bisheng::core_ratio(0,1)]] __global__ __aicore__ void CombineKernel(hep::Device d,hep::CombineArgs a,uint64_t epoch) {
+    if(d.singleGroup) {SingleGroupCombine(d,a,epoch);return;}
     const auto core=get_block_idx(),cores=get_block_num();const auto dispatchEpoch=epoch;
     Flush(d.arena);auto m=GetMemory(d);auto w=GetWork(d);
     StageBegin(d,1);StageMark(d,1,0);
@@ -428,3 +495,4 @@ extern "C" void hep_mailbox_probe_launch(void* stream,hep::Device d,uint32_t rou
 }
 
 extern "C" uint32_t hep_payload_implementation() { return HEP_VECTOR_PAYLOAD; }
+extern "C" uint32_t hep_device_protocol_version() { return 2; }

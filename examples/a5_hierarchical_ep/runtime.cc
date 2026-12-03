@@ -661,6 +661,7 @@ struct Runtime {
         };
         for(bool cached:{false,true}) {
             KernelConfig config{variables,gate,traceVariables,cached,token,device.arena,c,device.layout,&peers,&addresses};
+            config.stages=hep::PayloadStages(device.singleGroup);
             auto* handle=cached?&cachedCombineKernel:&fullCountsKernel;
             // Separate register rounds retain the previously validated SDK limit.
             registerProfile(cached?"HierarchicalEpCachedCombine":"HierarchicalEpFullCounts",config,handle);
@@ -691,6 +692,8 @@ struct Runtime {
         std::printf("HEP_PAYLOAD_PROFILE rank=%u impl=%s tile_elements=4096 copy_tile_bytes=8192 double_buffer=%u planner_ub_offset=32768 phase_barriers=retained\n",c.rank,HEP_VECTOR_PAYLOAD?"vector":"scalar",unsigned(HEP_VECTOR_PAYLOAD));
         std::printf("HEP_METADATA_PROFILE rank=%u indexed=%u reverse_maps=dispatch_scoped parallel_prepare=%u expert_list_store=%s metadata_read=fields32\n",c.rank,device.indexedMetadata,device.indexedMetadata,device.indexedMetadata?"single_write":"cached_reference");
         std::printf("HEP_EXECUTION_PROFILE rank=%u mode=fused aiv_launches=1 ccu_launches=1 runtime_hccl_calls=0 planning_stages=1 configurable_aiv=1 count_reuse_available=1 node_global_target_planner=1\n",c.rank);
+        std::printf("HEP_SCHEDULE_PROFILE rank=%u single_group=%u dispatch_stages=%u combine_stages=%u\n",
+            c.rank,device.singleGroup,hep::PayloadStages(device.singleGroup),hep::PayloadStages(device.singleGroup));
         std::fflush(stdout);
     }
     void Bind(void* stream) {
@@ -712,6 +715,7 @@ extern "C" int hep_create_v2(uint32_t rank,uint32_t world,uint32_t tokens,uint32
     uint32_t maxPaths,uint32_t l1,const char* manifest,const void* root,const void* metadataRoot,uint32_t dispatchType,uint32_t combineType,void** handle) {
     API_BEGIN
     Require(hep_payload_implementation()==HEP_VECTOR_PAYLOAD,"host/device payload build mismatch; check LD_LIBRARY_PATH and use separate processes");
+    Require(hep_device_protocol_version()==2,"host/device protocol mismatch; rebuild both shared libraries");
     Require(handle&&groups&&nodes&&dies&&root&&metadataRoot,"null create argument"); *handle=nullptr;
     Require(world>=2&&rank<world&&tokens>0&&width>0&&topk>0&&capacity>0&&maxPaths>0,"invalid dimensions");
     Require(uint64_t(world)*world+2ULL*world<=UINT32_MAX,"resource index overflow");
@@ -744,7 +748,10 @@ extern "C" int hep_create_v2(uint32_t rank,uint32_t world,uint32_t tokens,uint32
     hash^=dispatchType;hash*=1099511628211ULL;hash^=combineType;hash*=1099511628211ULL;
     const char* referenceMeta=std::getenv("HEP_REFERENCE_METADATA");
     r.device.indexedMetadata=topk<=hep::MetaTopK&&!(referenceMeta&&std::strcmp(referenceMeta,"1")==0);
-    std::vector<uint64_t> signature{world,tokens,width,topk,capacity,maxPaths,l1,hash,r.device.debugWaitPolls,r.device.indexedMetadata};
+    const char* single=std::getenv("HEP_SINGLE_GROUP");
+    const bool singleRequested=single&&std::strcmp(single,"1")==0;
+    r.device.singleGroup=singleRequested&&hep::SingleGroupEligible(world,group.data(),node.data(),r.device.indexedMetadata);
+    std::vector<uint64_t> signature{world,tokens,width,topk,capacity,maxPaths,l1,hash,r.device.debugWaitPolls,r.device.indexedMetadata,singleRequested,r.device.singleGroup};
     auto signatures=r.GatherHost(signature);
     for(uint32_t p=0;p<world;++p) Require(std::equal(signature.begin(),signature.end(),signatures.begin()+p*signature.size()),"rank configuration mismatch");
     CHECK(aclrtCreateStream(&r.routeStream));
@@ -782,10 +789,11 @@ extern "C" int hep_dispatch_v2(void* handle,void* stream,const void* hidden,cons
         reinterpret_cast<uint64_t>(experts),reinterpret_cast<uint64_t>(weights),reinterpret_cast<uint64_t>(background),
         reinterpret_cast<uint64_t>(output),reinterpret_cast<uint64_t>(ids),reinterpret_cast<uint64_t>(count),
         reinterpret_cast<uint64_t>(scales),reinterpret_cast<uint64_t>(outputScales)};
-    Require(r.sequence<=UINT64_MAX-4,"sequence exhausted; recreate runtime");
+    const auto steps=hep::DispatchEpochs(r.device.singleGroup);
+    Require(r.sequence<=UINT64_MAX-steps,"sequence exhausted; recreate runtime");
     CHECK(HcommCcuKernelLaunch(r.thread,r.fullCountsKernel,nullptr,0));
     hep_dispatch_fused_launch(stream,r.device,args,r.sequence);
-    r.sequence+=4;
+    r.sequence+=steps;
     r.dispatched=true;
     API_END
 }
@@ -798,7 +806,7 @@ extern "C" int hep_combine(void* handle,void* stream,const void* output,const vo
     Require(combined||!r.device.localTokens,"null nonempty combine output");
     const hep::CombineArgs args{reinterpret_cast<uint64_t>(output),reinterpret_cast<uint64_t>(background),
         reinterpret_cast<uint64_t>(combined),weighted};
-    const uint64_t steps=r.device.reuseCounts?3:4;
+    const uint64_t steps=hep::CombineEpochs(r.device.singleGroup,r.device.reuseCounts);
     Require(r.sequence<=UINT64_MAX-steps,"sequence exhausted; recreate runtime");
     CHECK(HcommCcuKernelLaunch(r.thread,r.device.reuseCounts?r.cachedCombineKernel:r.fullCountsKernel,nullptr,0));
     hep_combine_fused_launch(stream,r.device,args,r.sequence);
@@ -992,6 +1000,10 @@ extern "C" int hep_configure(void* handle,uint32_t dispatchCores,uint32_t combin
     r.device.dispatchCores=dispatchCores;r.device.combineCores=combineCores;r.device.reuseCounts=reuseCounts;
     std::printf("HEP_OPTIONS rank=%u dispatch_aiv=%u combine_aiv=%u reuse_counts=%u available_aiv=%ld\n",
         r.device.config.rank,dispatchCores,combineCores,reuseCounts,available);
+    std::printf("HEP_SCHEDULE_OPTIONS rank=%u single_group=%u dispatch_epochs=%u combine_epochs=%u pair_epochs=%u\n",
+        r.device.config.rank,r.device.singleGroup,hep::DispatchEpochs(r.device.singleGroup),
+        hep::CombineEpochs(r.device.singleGroup,reuseCounts),
+        hep::DispatchEpochs(r.device.singleGroup)+hep::CombineEpochs(r.device.singleGroup,reuseCounts));
     std::fflush(stdout);
     API_END
 }
@@ -1003,6 +1015,16 @@ extern "C" int hep_execution_metrics_v2(void* handle,uint64_t* output) {
     r.Sync(r.routeStream);
     CHECK(aclrtMemcpy(output,17*8,r.Pointer(r.device.layout.metrics),
         17*8,ACL_MEMCPY_DEVICE_TO_HOST));
+    API_END
+}
+
+extern "C" int hep_execution_schedule(void* handle,uint64_t* output) {
+    API_BEGIN
+    Require(handle&&output,"null schedule argument");
+    auto& r=*static_cast<Runtime*>(handle);std::lock_guard<std::mutex> lock(r.mutex);
+    const auto single=r.device.singleGroup;
+    output[0]=single;output[1]=output[2]=hep::PayloadStages(single);
+    output[3]=hep::DispatchEpochs(single);output[4]=hep::CombineEpochs(single,r.device.reuseCounts);
     API_END
 }
 

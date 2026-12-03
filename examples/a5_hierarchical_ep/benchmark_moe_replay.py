@@ -130,6 +130,7 @@ def main():
     p.add_argument('--mc2-capacity',type=int,help='actual TP1 model capacity; unnecessary if every call exceeds upstream limit')
     p.add_argument('--dispatch-aiv',type=int,choices=(1,2,4,8,16),default=4)
     p.add_argument('--combine-aiv',type=int,choices=(1,2,4,8,16),default=4)
+    p.add_argument('--expect-single-group',type=int,choices=(0,1),help='assert the runtime-selected transport schedule')
     p.add_argument('--iterations',type=int,default=100)
     p.add_argument('--warmup',type=int,default=10)
     p.add_argument('--library',type=Path,default=ROOT/'build_vector/libhierarchical_ep.so')
@@ -181,7 +182,7 @@ def main():
         source={str(path.name):sha256(path) for path in files}
         config={k:v for k,v in vars(args).items() if k not in ('steps','all_steps','output_dir','resume','archive','library')}
         env={k:os.environ.get(k) for k in ('HCCL_OP_EXPANSION_MODE','HCCL_ALGO','HCCL_BUFFSIZE','TASK_QUEUE_ENABLE',
-            'ASCEND_LAUNCH_BLOCKING','HEP_REFERENCE_PLANNER','HEP_COMPACT64_PLANNER','HEP_PROFILE_PLAN','HEP_PROFILE_STAGES','HEP_REFERENCE_METADATA','HEP_DEBUG_WAIT_POLLS')}
+            'ASCEND_LAUNCH_BLOCKING','HEP_REFERENCE_PLANNER','HEP_COMPACT64_PLANNER','HEP_PROFILE_PLAN','HEP_PROFILE_STAGES','HEP_REFERENCE_METADATA','HEP_SINGLE_GROUP','HEP_DEBUG_WAIT_POLLS')}
         identity=dict(config=config,world=world,archive_sha256=sha256(args.archive),source=source,
                       torch=torch.__version__,torch_npu=torch_npu.__version__,environment=env,scope=SCOPE,
                       native_contract=native_contract,native_runtime_config=runtime_config)
@@ -225,6 +226,8 @@ def main():
         ep=HierarchicalEP(token_bound,args.width,6,groups=[r//8 for r in range(world)],nodes=[r//8 for r in range(world)],
             dies=args.dies,capacity=capacity,library=str(args.library.resolve()),enable_l1=True,
             dispatch_dtype=dtype,combine_dtype=torch.bfloat16,dispatch_aiv=args.dispatch_aiv,combine_aiv=args.combine_aiv)
+        if args.expect_single_group is not None and ep.schedule['single_group']!=args.expect_single_group:
+            raise RuntimeError(f'unexpected execution schedule: {ep.schedule}')
         hep=HepReplay(ep,args,dtype,device_op);stream=torch.npu.current_stream()
         probe_columns=torch.linspace(0,args.width-1,33).long().unique()
         torch.npu.synchronize();dist.barrier()
@@ -232,7 +235,7 @@ def main():
         init_all=[None]*world;dist.all_gather_object(init_all,init_seconds)
         if rank==0:
             write_json(args.output_dir/'initialization.json',dict(seconds_by_rank=init_all,context_creations_per_rank=1,
-                ccu_profiles_per_rank=3,token_bound=token_bound,record_capacity=capacity,signature=signature))
+                ccu_profiles_per_rank=3,token_bound=token_bound,record_capacity=capacity,signature=signature,schedule=ep.schedule))
             print('MOE_REPLAY_INITIALIZED',json.dumps(dict(seconds=max(init_all),contexts_per_rank=1,calls=len(pending))),flush=True)
         expected_sequence=0
         events=[torch.npu.Event(enable_timing=True) for _ in range(3)]
@@ -311,7 +314,7 @@ def main():
                     round_context,args.output_dir,dist)
                 del probe,probe_y,probe_out,probe_experts,probe_sources,probe_columns_values
                 if backend!='native':
-                    expected_sequence+=14
+                    expected_sequence+=2*ep.pair_epochs
                     if ep.synchronize()['sequence']!=expected_sequence:raise RuntimeError('sequence changed across reused contexts')
                 oracle_seconds+=time.perf_counter()-check_start
                 samples=[];stage_samples=[];dist.barrier();loop_start=time.perf_counter()
@@ -336,10 +339,14 @@ def main():
                 check_combine(output,expected);del result,output,expert_output
                 status=metrics=None
                 if backend!='native':
-                    expected_sequence+=7*(args.warmup+args.iterations)
+                    expected_sequence+=ep.pair_epochs*(args.warmup+args.iterations)
                     status=ep.synchronize();metrics=ep.execution_metrics()
                     if status['sequence']!=expected_sequence:raise RuntimeError('sequence discontinuity')
                     if metrics['plan_calls']!=int(backend=='multipath'):raise RuntimeError('planner mode mismatch after policy switch')
+                    if metrics['payload_rounds']!=ep.schedule['combine_stages'] or metrics['cached_phases']!=ep.schedule['combine_stages']:
+                        raise RuntimeError('Combine executed an unexpected transport schedule')
+                    if metrics['control_rounds']!=1 or metrics['count_rounds']!=0:
+                        raise RuntimeError('Combine lost the count-reuse control exchange')
                     if backend=='direct' and status['relay_bytes']:raise RuntimeError('direct published alternate bytes')
                 oracle_seconds+=time.perf_counter()-check_start
                 gathered=[None]*world;dist.all_gather_object(gathered,dict(samples=samples,status=status,metrics=metrics,numeric_error=numeric_error,stage_samples=stage_samples))
@@ -356,7 +363,7 @@ def main():
                     includes=['quantization','permutation','counts','dispatch','expert_layout','inverse_permutation','weighted_combine','host_bridge'],
                     excludes=['router','expert_GEMM','initialization','input_preparation','oracles'],
                     precision=dict(dispatch=args.dtype,combine='bf16',native_quant_type=str(quant.quant_type)),
-                    context_creations_per_rank=1,activations_and_weights='synthetic; token counts/top-k routes are real')
+                    context_creations_per_rank=1,schedule=ep.schedule,activations_and_weights='synthetic; token counts/top-k routes are real')
                 write_json(args.output_dir/f'step_{index:04d}.json',report);reports.append(report)
                 summary=summarize(reports,indices);write_json(args.output_dir/'summary.json',summary)
                 print('MOE_REPLAY_PROGRESS',json.dumps(dict(step=index,completed=len(reports),total=len(indices),timings=timings)),flush=True)

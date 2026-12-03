@@ -93,13 +93,15 @@ if unsupported_control:
 print('CCU_GRAPH_ABI_PASS no_sub_imports=1 no_while_imports=1 no_var_compare_imports=1 (no CCU registration or NPU execution)')
 library = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
 actual_payload = library.hep_payload_implementation()
+if library.hep_device_protocol_version() != 2:
+    raise RuntimeError('host/device kernel argument ABI mismatch')
 if actual_payload != int(sys.argv[2] == 'vector'):
     raise RuntimeError('host/device payload build mismatch; check LD_LIBRARY_PATH')
 print(f'PAYLOAD_BUILD_ABI_PASS impl={sys.argv[2]} (no NPU execution)')
 for name in ('hep_create', 'hep_dispatch', 'hep_create_v2', 'hep_dispatch_v2',
              'hep_matrix_prepare', 'hep_matrix_run', 'hep_matrix_run_mode', 'hep_matrix_read',
              'hep_plan_timing', 'hep_stage_timing', 'hep_record_bytes', 'hep_combine', 'hep_synchronize', 'hep_close',
-             'hep_set_direct_only', 'hep_set_local_tokens', 'hep_prepare_iteration', 'hep_execution_metrics', 'hep_configure', 'hep_execution_metrics_v2', 'hep_execution_metrics_v3', 'hep_mailbox_probe'):
+             'hep_set_direct_only', 'hep_set_local_tokens', 'hep_prepare_iteration', 'hep_execution_metrics', 'hep_configure', 'hep_execution_schedule', 'hep_execution_metrics_v2', 'hep_execution_metrics_v3', 'hep_mailbox_probe'):
     getattr(library, name)
 print('ABI_CHECK PASS (no NPU execution)')
 PY

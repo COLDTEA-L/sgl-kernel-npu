@@ -40,6 +40,18 @@ class StageTimingTest(unittest.TestCase):
         record[24]=161
         with self.assertRaisesRegex(ValueError,'exchange substage'):decode_record(record)
 
+    def test_skipped_single_group_phases(self):
+        dispatch=self.record();dispatch[1:7]=[dispatch[0]]*6
+        dispatch[25:32]=list(range(212,219))
+        decoded=decode_record(dispatch)
+        self.assertEqual(set(decoded['exchange_details']),{'secondary'})
+        self.assertTrue(all(decoded['ticks'][name]==0 for name in STAGES[:6]))
+        combine=self.record();combine[7:13]=[combine[6]]*6
+        combine[18:25]=list(range(152,159))
+        decoded=decode_record(combine)
+        self.assertEqual(set(decoded['exchange_details']),{'primary'})
+        self.assertTrue(all(decoded['ticks'][name]==0 for name in STAGES[6:12]))
+
     def test_native_hooks_call_original_methods_once(self):
         calls=[];marks=[];result=object()
         class Trace:

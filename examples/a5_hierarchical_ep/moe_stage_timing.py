@@ -129,11 +129,16 @@ def main():
                     for op in ('dispatch', 'combine'):
                         cores = report['identity']['config'][op+'_aiv']
                         decoded = [decode_record(r, args.syscnt_hz) for r in sample['device'][op][:cores]]
+                        schedule=report.get('schedule',{})
+                        if schedule.get('single_group'):
+                            expected={'secondary'} if op=='dispatch' else {'primary'}
+                            if set(decoded[0].get('exchange_details',{}))!=expected:
+                                raise ValueError('single-group trace must contain exactly its active exchange')
                         # Per-core timeline only. Do NOT sum barriers over cores
                         # or sum maxima from different ranks as an operator time.
                         cases.append(dict(step=report['workload']['step_index'], rank=rank,
                             backend=run['backend'], round=round_id, sample=sample_id, operation=op,
-                            cores=decoded, bridge=sample['bridge'],
+                            cores=decoded, bridge=sample['bridge'],schedule=schedule,
                             largest_core0_interval=max(decoded[0]['ticks'],key=decoded[0]['ticks'].get)))
     if not cases:
         raise ValueError('no HEP stage samples')

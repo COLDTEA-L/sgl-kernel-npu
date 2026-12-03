@@ -80,6 +80,7 @@ python3 native_replay_runtime.py 2>&1 | tee logs/moe_native_replay/runtime_prefl
 此测试依赖已通过的向量化 HEP 正确性；新的 oracle 还会分别检查原生/HEP 的字节、scale、专家记录与加权输出。
 
 ```bash
+unset HEP_SINGLE_GROUP # 本节默认两阶段；一阶段见第2e步
 export HCCL_OP_EXPANSION_MODE=CCU_SCHED
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 unset HEP_REFERENCE_PLANNER HEP_COMPACT64_PLANNER HEP_PROFILE_PLAN HEP_DEBUG_WAIT_POLLS HEP_DEBUG_CCU_BUILD
@@ -362,12 +363,144 @@ direct只跳过选路求解，仍需生成offset/本rank的命令。
 1. publish大：优化XN发布路径前先验证可见性/握手，不盲删Flush或gate。
 2. metadata/等待大：核实同组单机可收缩阶段。当前EP8单逻辑组的Dispatch首段、Combine末段
    payload都只到self，但仍执行两阶段协议；可以设计单阶段特化，同时保留EP32多组/跨机协议。
-   **本提交尚未实现阶段收缩**，不得报告已省掉该交换。
+   4d90b45 尚未实现阶段收缩；第2e步新增可选实现，需独立完成正确性及性能验收。
 3. payload_wait大：再用CCU/HCCL profiler分清远端就绪与实际传输，按相同rank/调用看关键路径。
 4. Dispatch映射/数据处理仍大：根据本版fields32的实测决定继续向量化描述符或调整tile。
 
 回传两种dtype的 stages.json、原始step_*.json和16核未插桩逐调用三基线数据。
 失败保留日志并停止；不要因为所有核 exchange 相同就宣布“网络已成唯一瓶颈”。
+
+## 2e. 单机单组一阶段：先回归，再与两阶段/原生对照
+
+本版新增 **`HEP_SINGLE_GROUP=1`**，默认0仍为两阶段。不是删除计时区间：
+
+- Dispatch 从原始输入按目标rank去重、直接打包，执行一次计数+payload交换，再展开专家记录。
+  省掉原先只到self的首副本阶段及其fanout中间复制。
+- Combine复用本次Dispatch的反向映射，先在专家rank加权归并，执行一次返回交换，
+  然后在源rank按原顺序归并输出；省掉原先只到self的末段。保留FP32累加/BF16舍入语义。
+- 一方向仍为1个AIV+1个CCU launch；pair的payload阶段4→2，默认计数复用时gate/sequence增量7→4。
+  Dispatch仍交换计数，Combine仍交换新错误/背景预算控制；没有删除必要的握手、Flush或错误传播。
+- 仅当所有rank属于**同一物理节点、同一逻辑组，且indexed映射可用**时启用。
+  多节点EP16/32/64/128、多逻辑组、reference metadata均回退两阶段。
+  启用判断不依赖EP=8；跨机去重与机内direct/relay仍保留。
+- 继续使用既有CCU规划/传输与IO-die转发，不改为AIV搬运远端payload。
+  matrix微基准协议不变。本次不宣称性能已达到native，必须实测完整边界。
+
+参考原生 `TokenDispatcherWithAll2AllV` 的结构：Dispatch保留permutation反向映射，
+Combine在通信前后复用映射完成unpermute/加权归并，而不是重建分组并绕行self通信。
+本次沿用这种简化数据流的思路，不直接替换成原生通信调用。
+我们的按目的rank去重、专家展开和BF16部分和仍需独立验证；不能把AllToAllV裸调用当成同语义baseline。
+服务器MoonEP A5适配中的批量GM↔UB搬运也支持继续优化payload，而非恢复标量逐字节循环；
+本次只收缩冗余阶段，不宣称已完成MoonEP式跨tile通信流水。
+
+EP32仍按 [FUSED_VALIDATION.md 第8步](FUSED_VALIDATION.md#8-四节点-ep32-验收) 验收四节点8卡，
+使用真实global rank的nodes/groups/dies和拓扑，不复制单机die配置冒充跨机。
+即使设置HEP_SINGLE_GROUP=1也应报告single_group=0、每方向stages=2，
+可在该测试命令追加 `--expect-single-group 0` 断言。没有跨机卡时该硬件项保持待测。
+
+### 2e-1 编译与合成协议回归
+
+先按第1步重新编译；需新增 `SINGLE_GROUP_CPU_PASS`、`INDEXED_PAYLOAD_PASS`、`ABI_CHECK PASS`。
+设备参数ABI已更新，必须使用同次编译的两个so，不能混入旧libhep_device.so。
+CPU覆盖独立两阶段oracle、BF16/FP8、正负权重、ragged/零token、核数1/2/4/8/16，
+以及EP16/32/64/128回退资格；这不是多机硬件验证。
+
+保持原NIC/IP、CANN9.3.0，使用空闲卡，工作目录仍为本examples目录：
+
+```bash
+unset HEP_REFERENCE_METADATA HEP_PROFILE_PLAN HEP_PROFILE_STAGES HEP_DEBUG_WAIT_POLLS HEP_DEBUG_CCU_BUILD
+export HCCL_OP_EXPANSION_MODE=CCU_SCHED
+LIB="$PWD/build_vector/libhierarchical_ep.so"
+for dtype in bf16 mxfp8; do
+  ASCEND_RT_VISIBLE_DEVICES=0,1 HEP_SINGLE_GROUP=1 \
+    torchrun --standalone --nproc_per_node=2 test_distributed.py \
+    --group-size 2 --dies 0,0 --tokens 8 --width 5120 --iterations 6 \
+    --dispatch-dtype "$dtype" --combine-dtype bf16 --signed-inputs \
+    --dispatch-aiv 4 --combine-aiv 4 --expect-single-group 1 --library "$LIB"
+done
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+for dtype in bf16 mxfp8; do
+  HEP_SINGLE_GROUP=1 torchrun --standalone --nproc_per_node=8 test_distributed.py \
+    --group-size 8 --dies 0,0,0,0,1,1,1,1 --tokens 8 --width 5120 --iterations 100 \
+    --dispatch-dtype "$dtype" --combine-dtype bf16 --signed-inputs --enable-l1 \
+    --dispatch-aiv 16 --combine-aiv 16 --expect-single-group 1 --library "$LIB"
+done
+# 关闭计数复用，仍为单阶段；以及多逻辑组自动回退。
+for scenario in no_reuse fallback; do
+  extra=(--group-size 8 --expect-single-group 1 --no-reuse-counts)
+  if [[ "$scenario" == fallback ]]; then extra=(--group-size 4 --expect-single-group 0); fi
+  HEP_SINGLE_GROUP=1 torchrun --standalone --nproc_per_node=8 test_distributed.py \
+    "${extra[@]}" --dies 0,0,0,0,1,1,1,1 --tokens 8 --width 5120 --iterations 6 \
+    --dispatch-dtype mxfp8 --combine-dtype bf16 --signed-inputs --enable-l1 \
+    --dispatch-aiv 16 --combine-aiv 16 --library "$LIB"
+done
+for injection in invalid_rank capacity combine_background; do
+  HEP_SINGLE_GROUP=1 torchrun --standalone --nproc_per_node=8 test_distributed.py \
+    --group-size 8 --expect-single-group 1 --dies 0,0,0,0,1,1,1,1 \
+    --tokens 8 --width 5120 --dispatch-dtype mxfp8 --combine-dtype bf16 \
+    --dispatch-aiv 16 --combine-aiv 16 --inject "$injection" --library "$LIB"
+done
+```
+
+启用时 `HEP_SCHEDULE_PROFILE single_group=1 dispatch_stages=1 combine_stages=1`，
+`HEP_SCHEDULE_OPTIONS pair_epochs=4`，默认Combine metrics为cached_phases=1、control_rounds=1、count_rounds=0、payload_rounds=1。
+no_reuse改为cached_phases=0、control_rounds=0、count_rounds=1，pair_epochs仍4。
+100轮结束sequence=400；fallback的6轮结束sequence=42，标记single_group=0、stages=2。
+错误注入应分别打印 `HEP_EXPECTED_ERROR_PASS`，不能挂死或只一个rank报错。
+全部断言由脚本执行，不要求均衡合成路由一定分流。
+多组EP8回退只验证通用协议，**不冒充EP32真实跨机通过**。
+
+### 2e-2 真实路由完整算子正确性
+
+先测已能运行的MXFP8，再测BF16；原生rc=15时保留现场，确认干净卡后重试，
+不能用skip-native或放宽数值界代替通过。三个backend、完整Dispatch+Combine均保留。
+
+```bash
+for dtype in mxfp8 bf16; do
+  HEP_SINGLE_GROUP=1 torchrun --standalone --nproc_per_node=8 benchmark_moe_replay.py \
+    --steps 0 243 2 --dtype "$dtype" --native-quant-type W4A8MXFP \
+    --dies 0,0,0,0,1,1,1,1 --width 5120 --dispatch-aiv 16 --combine-aiv 16 \
+    --expect-single-group 1 --library "$LIB" --warmup 2 --iterations 3 \
+    --output-dir "logs/moe_native_replay/single_smoke_${dtype}"
+done
+```
+
+需要 `MOE_REPLAY_SUITE_PASS`、summary COMPLETE、全部probe通过，不能用冒烟P50宣称性能。
+初始化/step JSON新增schedule；每调用HEP sequence增量为 `4×(2+2+3)×4=112`，
+顺序结束为112/224/336。脚本从runtime读取schedule核对，已取消写死7。
+每个调用仍独立构建反向映射，不能复用前一调用路由/计数。
+
+### 2e-3 同一提交、未插桩的性能对照
+
+正确性通过后，先按以下两模式各跑一遍；卡窗口允许时反向再跑1/0（新目录），
+避免将环境变化当收益。保留各自native基线，不把旧提交或微基准作为完整算子分母。
+
+```bash
+for dtype in mxfp8 bf16; do
+  for mode in 0 1; do
+    HEP_SINGLE_GROUP="$mode" torchrun --standalone --nproc_per_node=8 benchmark_moe_replay.py \
+      --steps 243 0 2 --dtype "$dtype" --native-quant-type W4A8MXFP \
+      --dies 0,0,0,0,1,1,1,1 --width 5120 --dispatch-aiv 16 --combine-aiv 16 \
+      --expect-single-group "$mode" --library "$LIB" --warmup 10 --iterations 100 \
+      --output-dir "logs/moe_native_replay/single_perf_${dtype}_mode${mode}"
+  done
+done
+```
+
+回传每个idx的native/direct/multipath Dispatch、Combine、pair P50，以及schedule、
+规划器profile、实际分流量；分别计算“一阶段vs两阶段同策略”“multi vs direct”“multi vs native”。
+`comparisons`单位是percent_reduction；call_p50_sum是多调用求和，不是一次调用延迟。
+一阶段若仍落后native，如实报告。多路径收益不能替代达到native性能的验收。
+
+### 2e-4 必要时重测分项（不参与性能结论）
+
+第2e-3仍有明显差距时，复用第2d命令，前缀加 `HEP_SINGLE_GROUP=1`、参数加
+`--expect-single-group 1`，使用新的 `single_exchange_*` 输出目录。
+解析器要求单阶段Dispatch只有secondary exchange、Combine只有primary exchange；
+已省去的阶段时间为0，不能要求旧版本每方向两段exchange。
+关注实际执行阶段的metadata/publish/payload_wait以及专家展开/最终归并，
+按同rank同调用看关键路径，不跨rank相加，不假设ticks=ns。
+完成这轮局部对照后再决定第3步全量259调用，避免一开始占用大量卡时。
 
 ## 3. 同进程跑全部 259 次，支持续跑
 
@@ -421,3 +554,8 @@ done
 服务器 cam_lyw_92 中做 CANN 编译、CPU 非均匀/空 token/策略切换数值 oracle、源码 selector 阈值和量化模式检查、
 报告/续跑校验；开发机无 NPU。以上是待实验机执行的完整验证流程，不宣称原生或新复用接口已经上卡通过。
 MC2 路径只在选择条件成立时调用；这份 EP8 真实数据不会覆盖 MC2 硬件执行，不能用 ALLTOALL 的通过标记替代它。
+
+2026-12-03 单机阶段收缩实现：已在服务器 `cam_lyw_92`（CANN9.2编译环境、无NPU）完成
+`SINGLE_GROUP_CPU_PASS`、`INDEXED_PAYLOAD_PASS`、全套CPU测试、CCU图ABI检查和vector设备/host库编译。
+CPU单阶段输出与独立两阶段参考逐字节比较通过；不代表设备并发/缓存可见性、CCU注册或实际跨机验证。
+实验机仍按本文使用 `yuanwen_dsk` CANN9.3.0。
