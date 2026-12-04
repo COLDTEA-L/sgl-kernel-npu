@@ -107,20 +107,25 @@ Host 传入当前输入/输出指针和运行参数，不会在 Dispatch 半途�
 
 ### 4.1 完整流程图
 
-```mermaid
-flowchart TD
-    H["各 rank Host 提交 CCU Dispatch + AIV Dispatch"] --> P0["AIV: 按 token 和目标节点去重并打包"]
-    P0 --> M0["CCU: 交换阶段一计数"]
-    M0 --> O0["AIV: 算偏移和容量; 不做多路径搜索"]
-    O0 --> D0["CCU: 阶段一发送首副本; rank 0 到 rank 9"]
-    D0 --> P1["rank 9 AIV: 读包内路由; 构建到 rank 9 和 10 的 fanout"]
-    P1 --> M1["CCU: 交换阶段二计数"]
-    M1 --> Q["各 rank AIV block 0: 计算本节点完整多路径计划"]
-    Q --> X["AIV: 只发布本 rank 的 XN 命令并置 gate"]
-    X --> D1["CCU: direct 与 alternate 分段发送; rank 9 到 rank 10"]
-    D1 --> E["AIV: 展开为本地专家输入并保存反向映射"]
-    E --> N["接入层: 原生专家排序; 返回模型"]
-```
+图中每个大框是一张卡对应的 rank，内部区分 Host、Device、AIV 和 CCU。**rank 0、rank 9、rank 10 都在第 1 步由自己的 Host 下发**；接收方也必须启动 AIV / CCU，参与计数、接收地址、错误与完成握手。实际是全部 EP rank 都参与，零 token rank 也不例外。
+
+![多机 Dispatch：三个 rank 内的 Host、AIV、CCU 及编号执行步骤](diagrams/dispatch-rank-flow.svg)
+
+| 步骤 | 参与者与执行位置 | 对这个 token 做什么 |
+| --- | --- | --- |
+| ① | 所有 rank 的 Host → 本卡 Device | 每个 Host 先提交本卡 CCU Dispatch，再提交本卡融合 AIV Dispatch；图中 ①a / ①b 是这两次提交。各 Host 不要求在同一个时刻提交，但必须参与同一次 collective。 |
+| ② | rank 0 AIV；其他 rank 同时准备各自输入 | 按 token、目标节点去重和打包，确定节点 B 的 primary 是 rank 9，保存 rank 9 / 10 的专家路由。 |
+| ③ | 所有 rank 的 CCU ↔ 本卡 AIV | CCU 交换第一阶段计数；完成后 AIV 计算发送 / 接收偏移和容量，写 XN、置 gate。此阶段不搜索多路径。 |
+| ④ | rank 0 CCU → rank 9 CCU / 接收 HBM | 基础跨机通道发送一个首副本。CCU 完成后更新 Done，rank 9 AIV 才继续消费收到的记录。 |
+| ⑤ | rank 9 AIV | 读首副本中的专家路由，构建到 rank 9、10 的 fanout 记录及第二阶段计数。CPU 不需要解析这张转发表。 |
+| ⑥ | 所有 rank 的 CCU | 交换第二阶段计数，在各卡 HBM 中形成本阶段流量矩阵。图中省略全 EP 的计数交换连线。 |
+| ⑦ | 每个 rank 的 AIV block 0 → 本卡 CCU | 根据同一矩阵求解本物理节点计划。rank 9 与 rank 10 都计算节点 B 的计划，但各自仅通过 XN / gate 发布自己的发送行；没有 rank 9 CPU 再下发 planner。 |
+| ⑧ | rank 9 CCU → rank 10 CCU / 接收 HBM | 按计划执行 direct + alternate 分段传输；给 rank 9 自己的部分走本地数据处理 / 自拷贝路径。 |
+| ⑨ | rank 9 / 10 AIV，随后接入层原生布局算子 | 根据本地专家槽展开输入、保存 Dispatch 反向映射，再完成专家排序，供后续专家计算使用。 |
+
+**读图约定：**编号表示这条 token 路径的先后依赖，不表示九次 Host 下发。②–⑨ 的核心流程在第 ① 步已提交的融合 AIV / CCU 程序内推进；末尾原生布局操作由接入层另行提交。灰色虚线是控制，青色实线是 payload。每个 Device 内的 `XN / gate → CCU → Done / epoch → AIV` 会在不同阶段反复使用，具体握手见第 7 节。
+
+这里只画了 `0→9→10` 这一条数据路径：rank 0 也参与第二阶段，rank 10 也参与第一阶段，只是示例 token 在这些位置没有对应的远端发送。alternate 可能经过其他 helper 的 IO die，图中未展开；**rank 9 是接收首副本并执行 fanout 的 primary，不等同于不落 HBM 的 IO-die helper。**
 
 ### 4.2 阶段一：跨节点只发送一个首副本
 
@@ -160,17 +165,20 @@ rank 9 的 AIV 从首副本中读到目标 rank 9、10：
 
 专家输出已经产生后，Combine 的目标是回到来源 token：
 
-```mermaid
-flowchart TD
-    H["各 rank Host 提交 CCU Combine + AIV Combine"] --> R0["AIV: 复用本次 Dispatch 反向映射; 本卡专家加权局部归并"]
-    R0 --> C0["复用 Dispatch 阶段二计数的转置; CCU 交换新控制信息"]
-    C0 --> P["各 rank AIV block 0: 对节点内汇集做多路径 planning"]
-    P --> T0["CCU: rank 10 到 primary rank 9; 可 direct + alternate"]
-    T0 --> R1["rank 9 AIV: 按来源 token 汇总本节点贡献"]
-    R1 --> C1["复用 Dispatch 阶段一计数的转置; 计算返回偏移"]
-    C1 --> T1["CCU: rank 9 到来源 rank 0; 跨机返回一份节点结果"]
-    T1 --> R2["rank 0 AIV: 汇总各节点结果并写最终 BF16 输出"]
-```
+![多机 Combine：三个 rank 内的 Host、AIV、CCU 及编号执行步骤](diagrams/combine-rank-flow.svg)
+
+| 步骤 | 参与者与执行位置 | 对这个 token 做什么 |
+| --- | --- | --- |
+| ① | 所有 rank 的 Host → 本卡 Device | 专家输出可用后，各 Host 分别提交本卡 CCU Combine 和融合 AIV Combine。来源 rank 0 也要启动，负责接收并恢复最终 token。 |
+| ② | rank 9 / 10 AIV；所有 rank 的 CCU 参与控制协议 | AIV 使用本次 Dispatch 的反向映射，对本卡同一 token 的专家贡献加权归并。默认复用 Dispatch 第二阶段计数的转置，CCU 仍交换本轮需要的控制信息。 |
+| ③ | 每个 rank 的 AIV block 0 → 本卡 CCU | 对本节点汇集流量做多路径 planning，发布本 rank 的 XN 命令并置 gate。本例实际发出 `10→9` 分流命令的是 rank 10 AIV。 |
+| ④ | rank 10 CCU → rank 9 CCU / 接收 HBM | 使用 direct + alternate 将 rank 10 的本卡归并结果发给 primary rank 9；完成后通过 Done 通知 AIV。 |
+| ⑤ | rank 9 AIV | 将本卡贡献与 rank 10 等同节点 rank 的贡献归并，形成这个 token 在节点 B 的一份节点结果。 |
+| ⑥ | 所有 rank 的 AIV → 本卡 CCU | 默认复用 Dispatch 第一阶段计数的转置，计算返回偏移并发布 payload 命令；仍有地址 / 错误 / 完成握手，但不再做机内多路径搜索。 |
+| ⑦ | rank 9 CCU → rank 0 CCU / 接收 HBM | 基础跨机通道返回一份节点结果，完成后更新 Done。 |
+| ⑧ | rank 0 AIV | 汇总各目标节点返回的结果，按来源 token 顺序生成最终 BF16 输出。 |
+
+这张图中的编号从 Combine 的第 ① 步重新开始。所有 rank 都执行本次 Combine；图中向左的青色箭头表示示例 token 的返回方向。**Dispatch 的多路径规划在跨机接收之后，Combine 的多路径规划在跨机返回之前。** 两者均由 AIV 在 Device 内推进，不需要中途让 Host 收回计划再下发。
 
 具体到 rank 9、10：
 
