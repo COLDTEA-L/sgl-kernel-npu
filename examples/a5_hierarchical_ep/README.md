@@ -1,5 +1,7 @@
 # A5 分层多路径 EP：融合 Dispatch / Combine
 
+首次方案交流先读 [多路径 MoE：目标、方案、接入与收益](MULTIPATH_MOE_OVERVIEW.md)：用 Dispatch/Combine 流程图和关键代码差异说明价值与接入方式；具体接口和验收命令再看下方接入手册。
+
 给 vLLM Ascend 接入开发者：先读 [多路径 MoE 接入说明](VLLM_ASCEND_INTEGRATION_GUIDE.md)，包含目标、配置开关、Python/C 接口、单机/多机替换边界，以及无需模型权重的验收步骤。
 
 面向首次阅读者的完整设计说明见 [AIV + CCU 多路径 MoE 算子设计讲解](DESIGN_GUIDE.md)：包含当前单机/多机接入、Host 下发、planner 位置、AIV/CCU 握手，以及历史 `%6` 选槽思路与现行 primary 规则的区别。本文下方保留分层核心和历史验证说明；最新原生布局接入范围以设计讲解及 [CCU_NATIVE_TRANSPORT.md](CCU_NATIVE_TRANSPORT.md) 为准。
