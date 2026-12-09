@@ -105,6 +105,26 @@ planner 当前读取的是本次阶段统计，不是自动采集整机其他任
 
 在目标 CANN 9.3.0 环境编译算子，部署同次构建的 `libhierarchical_ep.so` 与 `libhep_device.so`。vLLM Ascend 的适配层加载动态库，在首次使用时初始化通信上下文，并在后续调用中复用。
 
+**需要 Python 接入模块，但不需要在 DeepSeek 模型的每一层手工 import 或调用底层动态库。** 我们已经把导入和选择逻辑接进 vLLM Ascend 的 MoE 通信后端：
+
+```python
+# vLLM Ascend 的 moe_comm_method.py 内：
+# 只有配置启用 CCU 时，才导入并构造这个 dispatcher。
+from vllm_ascend.ops.fused_moe.ccu_dispatcher import TokenDispatcherWithCcu
+```
+
+`TokenDispatcherWithCcu` 内部再使用 `ccu_transport.py` 中的 `CcuRuntime`；后者通过 `ctypes.CDLL(config.library)` 加载编译好的 Host 动态库，调用其 C 接口。调用关系是：
+
+```text
+模型已有的 MoE 调用
+  → vLLM Ascend 根据配置构造 TokenDispatcherWithCcu
+  → CcuRuntime（Python 封装，管理通信上下文、stream、缓冲区）
+  → libhierarchical_ep.so 的 C 接口
+  → AIV / CCU 执行
+```
+
+因此部署要同时具备**已接入的 vLLM Ascend Python 代码 + 匹配的两个动态库 + 启用配置**。只编译出一个 `.so`、或只在任意模型文件中写一句 import，不会自动替换原生通信。使用我们的接入分支时，模型启动者只需配置；移植到其他分支时，由框架维护者加入第三部分展示的 dispatcher 选择和通信替换点。
+
 模型侧通过 `additional_config.ccu_moe` 选择后端，使用同一份接入代码即可对照：
 
 | 配置 | 行为 |
@@ -144,22 +164,80 @@ planner 当前读取的是本次阶段统计，不是自动采集整机其他任
 +    return None, output, _Submitted()
 ```
 
-**被替换的是 MoE Dispatch 的 payload/scale AllToAll 和 Combine 的反向 AllToAll。** 原生 token 排列、量化、专家排序与加权归并继续复用。原生计数 AllGather 保留，其结果按目标 rank 聚合为设备端流量矩阵，直接交给 planner，不重复统计一遍。
+**这几行的含义是：“原生流程已准备好待传输的数据，现在改用我们的 CCU 传输，并以原来约定的返回形式交还接收结果。”** `self` 是当前 `TokenDispatcherWithCcu` 对象，不是模型或另一张卡。
 
-`self.combining` 区分正向与返回传输；返回时使用同次 Dispatch 矩阵的转置。`_Submitted` 保持原有调用接口形式，完成顺序由 CCU/AIV 协议和调用方 stream 保证，不是在这里直接返回尚无依赖保护的数据。
+| 代码 | 含义 |
+| --- | --- |
+| `tensor.contiguous()` | 待发送的本卡数据，保证连续布局；可能是 token payload，也可能是配套 MX scale。此时已由原生流程按目的 rank 分段 |
+| `self.runtime` | 当前 dispatcher 持有的 `CcuRuntime` 对象，管理已初始化的 CCU 上下文、动态库和 stream，并跨调用复用 |
+| `self.runtime.transfer(...)` | 我们的 Python 传输方法；校验输入、分配接收 Tensor，再调用动态库的 `hep_transport(...)` 提交实际传输，返回接收 Tensor；不是 PyTorch 自带函数，也不只是生成计划 |
+| `self.count_matrix` | 本次 Dispatch 的设备端 `M[src,dst]` 记录数矩阵，由原生计数汇集结果生成，供偏移计算与 planner 使用 |
+| `input_splits / output_splits` | 本 rank 发给各 rank / 从各 rank 接收的记录数；决定发送与接收 Tensor 如何分段 |
+| `self.combining` | 一个布尔值：Dispatch 入口置为 false，Combine 入口置为 true。传给 `transfer` 的最后一个参数 `transpose`，表示按原矩阵还是转置矩阵解释流量；**它不是“是否开启多路径”的开关** |
+| `output` | 本卡接收 Tensor，按来源 rank 分段；随后仍由原生流程做专家排序或逆排列/归并 |
+| `None, output, _Submitted()` | 保持调用方原来解包三个返回值的形式；当前调用方忽略第一项，使用第二项数据，并调用第三项的 `.wait()` |
+
+多路径是否开启由 `ccu_direct / ccu_multipath` 配置决定；`self.combining` 只标识正向 Dispatch 还是反向 Combine。
+
+`_Submitted()` 是我们定义的轻量接口适配对象，不是一个新算子，也不是负责发送数据的对象。当前实现为：
+
+```python
+class _Submitted:
+    def wait(self):
+        return None
+```
+
+之所以 `.wait()` 不再额外做 Host 同步，是因为 `transfer()` 已将传输相关工作、AIV 等待 CCU Done，以及输出复制安排在调用方 stream 上；同 stream 的后续处理按顺序消费输出。`record_stream` 则负责保护 Tensor 的分配器生命周期，不能代替执行依赖。**Python 方法返回不等于设备已完成；这里依靠 stream 顺序保证正确性。** 跨 stream 使用必须另建依赖，并遵守接入手册中的任务队列约束，不能把“空 wait”照搬到任意异步传输。
+
+被替换的是 MoE Dispatch 的 payload/scale AllToAll 和 Combine 的反向 AllToAll。原生 token 排列、量化、专家排序与加权归并继续复用；原生计数 AllGather 保留，其结果直接生成 planner 所需矩阵。
 
 ### 3.4 多机：相同模型接口，内部切换为分层 Dispatch/Combine
 
-多机不能只用 raw AllToAll 替换实现节点去重。因此新 dispatcher 根据物理节点映射切换内部流程。以下摘取当前 Dispatch 的实际选择逻辑：
+多机不能只用 raw AllToAll 替换实现节点去重。因此新 dispatcher 根据物理节点映射选择两种**完整的 Dispatch 流程**：
 
 ```python
+# value 是 MoETokenDispatchInput：
+# 含本卡 hidden_states、topk_ids、topk_weights、routing 和 quant。
 if not self.ccu_config.hierarchical:
-    result = super().token_dispatch(value)       # 单机：复用原生处理
+    result = super().token_dispatch(value)       # 单机：原生处理 + 覆写后的 CCU 传输
 else:
-    result = self._hierarchical_dispatch(value)  # 多机：去重 + CCU 分层传输
+    result = self._hierarchical_dispatch(value)  # 多机：分层分发 + 专家布局适配
+
+self.active_metadata = result.combine_metadata  # 保存本次返回配对信息
+return result
 ```
 
-多机路径通过 `hep_dispatch_v2()` 和 `hep_combine()` 完成节点去重、分发、归并及 CCU 通信；适配层复用原生量化、专家布局操作，并将结果封装回原生 Dispatch 输出类型。EP32 的跨机和机内 payload 均由 CCU 执行。
+**`super().token_dispatch(value)` 为什么仍会使用我们的通信？**
+
+这里 `super()` 指父类 `TokenDispatcherWithAll2AllV`，复用的是父类的整体处理流程；执行时 `self` 仍然是子类 `TokenDispatcherWithCcu` 的对象。父类流程调用 `self._all_to_all(...)` 时，会进入子类覆写的 CCU 方法。这就是“复用原生处理、替换通信”的具体实现。
+
+```text
+单机 super().token_dispatch(value)：
+  原生统计 / 排列
+    → 按配置做原生量化
+    → self._all_to_all(...)：此处实际执行我们的 CCU 传输
+    → 原生接收后专家排序
+    → 返回 result
+```
+
+**`self._hierarchical_dispatch(value)` 做什么？**
+
+它是我们实现的多机 Dispatch 方法：把全局专家 ID 转成目标 rank 和卡内专家编号，按配置复用原生量化，再调用 `hep_dispatch_v2()` 执行节点去重、跨机首副本传输和节点内分发。得到接收记录后，适配层完成本地专家排序、分组和反向映射封装。EP32 的跨机与机内 payload 都由 CCU 执行。后续 Combine 再通过对应分层流程调用 `hep_combine()`，不是在 Dispatch 中提前执行归并。
+
+**`result` 是什么？不是“准备发送的 token”，而是本 rank 的专家计算所需的 Dispatch 输出。**
+
+两个分支都返回 `MoETokenDispatchOutput`，而不是单个 Tensor 或待执行的通信计划：
+
+| 字段 | 交给模型的内容 |
+| --- | --- |
+| `result.hidden_states` | 从各来源 rank 路由到**本卡专家**的输入记录，已按本地专家组织；通常为 `[N_received,H]`，N 不等于本卡原先的 token 数 |
+| `result.dynamic_scale` | 量化时与上述输入逐记录对应的 scale；非量化路径通常为 None |
+| `result.group_list / group_list_type` | 说明这些记录如何按本地专家分组，供原有专家 GEMM 使用 |
+| `result.combine_metadata` | 将来把专家结果送回原 token 所需的配对信息；保留到 Combine 原样传回，不作为专家 GEMM 的数值输入 |
+
+例如 rank 0 的 token 命中 rank 9 的专家，那么 rank 9 的 `result.hidden_states` 中会有该专家需要的输入记录。**此时专家 GEMM 还没有执行**；下一步才用 `result` 中的数据、scale 和分组信息运行专家计算。rank 0 的 `result` 则是路由到 rank 0 本地专家的输入，不是“rank 0 刚发出去的那批数据”。
+
+从接口语义看，Dispatch 已涵盖准备、通信和接收后处理；从异步执行看，部分 Device 工作可能仍在 stream 中排队，后续专家计算依靠已建立的 stream 顺序消费结果，不能据此认为 Host 返回时 NPU 已完全空闲。
 
 ### 3.5 模型提供什么，得到什么
 
@@ -213,4 +291,4 @@ dispatcher.token_combine(专家输出, 同次 combine_metadata)
 
 实现参考（供会后阅读）：[模型 dispatcher 选择](https://github.com/COLDTEA-L/vllm-ascend-v41-private/blob/40e136b1bac8c635c0466a8e1c0817ca35004b68/vllm_ascend/ops/fused_moe/moe_comm_method.py#L309)、[CCU dispatcher](https://github.com/COLDTEA-L/vllm-ascend-v41-private/blob/40e136b1bac8c635c0466a8e1c0817ca35004b68/vllm_ascend/ops/fused_moe/ccu_dispatcher.py#L124)、[完整设计讲解](DESIGN_GUIDE.md)、[接入手册](VLLM_ASCEND_INTEGRATION_GUIDE.md)。
 
-文档日期：2026-12-08。本文为方案交流材料，不改变运行时代码。
+文档日期：2026-12-09。本文为方案交流材料，不改变运行时代码。
